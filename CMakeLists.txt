@@ -5,15 +5,16 @@ set(CMAKE_OSX_ARCHITECTURES "arm64")
 
 set(CMAKE_CXX_STANDARD 20)
 
+# Add the include directory for header files, the src library needs it as well
+include_directories(include)
+
 # Add the src directory
 add_subdirectory(src)
 
-# Add the include directory for header files
-include_directories(include)
-
-# Find GLFW and GLEW packages
+# Find GLFW, GLEW, GLU and HDF5 packages
 find_package(glfw3 3.3 REQUIRED)
 find_package(GLEW REQUIRED)
+find_package(OpenGL REQUIRED)
 find_package(HDF5 COMPONENTS C CXX)
 
 add_executable(NBT main.cpp
@@ -34,8 +35,8 @@ add_executable(NBT main.cpp
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O2")
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O2")
 
-# Link GLFW and GLEW libraries
-target_link_libraries(NBT glfw GLEW::GLEW)
+# Link GLFW, GLEW and the OpenGL libraries
+target_link_libraries(NBT glfw GLEW::GLEW OpenGL::GL OpenGL::GLU)
 
 if(HDF5_FOUND)
     target_compile_definitions(NBT PRIVATE NBT_HAVE_HDF5)
