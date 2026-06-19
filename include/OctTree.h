@@ -5,9 +5,11 @@
 #ifndef OCTTREE_H
 #define OCTTREE_H
 
+#include "DeviceNode.h"
 #include "Particle.h"
 #include "fVector3.h"
 #include <array>
+#include <memory>
 #include <vector>
 
 namespace Physics {
@@ -33,6 +35,8 @@ class OctTree {
     mutable PseudoParticle pseudo_ = PseudoParticle{}; // Cached pseudo particle
     void computePseudo() const; // Internal method to compute psudo particle
 
+    int flattenInto(std::vector<DeviceNode> &nodes) const; // Appends the subtree, returns the index that follows it
+
 public:
     // Constructor with correct centre initialization
     OctTree(const fVector3 &position, const fVector3 &dimension)
@@ -52,6 +56,9 @@ public:
     [[nodiscard]] const std::array<std::unique_ptr<OctTree>, 8> &getChildren() const { return children; }
 
     [[nodiscard]] PseudoParticle getPseudoParticle() const;
+
+    // Copies the whole tree into a flat array for the GPU force kernel, this node ends up at index 0
+    void flatten(std::vector<DeviceNode> &nodes) const;
 
 
     // Subdivide the node into 8 children
