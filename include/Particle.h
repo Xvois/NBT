@@ -44,6 +44,10 @@ public:
         return acceleration;
     }
 
+    void setAcceleration(fVector3 acceleration) {
+        this->acceleration = acceleration;
+    }
+
     void setMass(int mass) {
         this->mass = mass;
     }

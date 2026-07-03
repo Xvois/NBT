@@ -17,6 +17,24 @@ find_package(GLEW REQUIRED)
 find_package(OpenGL REQUIRED)
 find_package(HDF5 COMPONENTS C CXX)
 
+# CUDA force kernel, skipped on Apple targets and when nvcc is missing
+option(NBT_ENABLE_CUDA "Build the CUDA force kernel" ON)
+
+set(NBT_CUDA_SOURCES)
+if(NBT_ENABLE_CUDA AND NOT APPLE)
+    include(CheckLanguage)
+    check_language(CUDA)
+    if(CMAKE_CUDA_COMPILER)
+        enable_language(CUDA)
+        set(CMAKE_CUDA_STANDARD 20)
+        set(CMAKE_CUDA_ARCHITECTURES 75) # Turing, the 2080 Ti
+        set(NBT_CUDA_SOURCES src/ForceKernel.cu)
+        message(STATUS "CUDA force kernel enabled")
+    else()
+        message(STATUS "No CUDA compiler found, forces will run on the CPU")
+    endif()
+endif()
+
 add_executable(NBT main.cpp
         include/fVector3.h
         src/fVector3.cpp
@@ -30,7 +48,14 @@ add_executable(NBT main.cpp
         src/Diagnostics.cpp
         include/Hdf5SnapshotWriter.h
         src/Hdf5SnapshotWriter.cpp
+        include/DeviceNode.h
+        include/ForceKernel.h
+        ${NBT_CUDA_SOURCES}
 )
+
+if(NBT_CUDA_SOURCES)
+    target_compile_definitions(NBT PRIVATE NBT_HAVE_CUDA)
+endif()
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O2")
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O2")
