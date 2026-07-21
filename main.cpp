@@ -15,6 +15,7 @@
 #include "Diagnostics.h"
 #include "Hdf5SnapshotWriter.h"
 #include "GalaxyInitializer.h"
+#include "ForceKernel.h"
 
 /*
  * 1000 - Base 224.027ms
@@ -25,6 +26,7 @@
  * 1000 - // + Hierarchical pseudos - 89.0132ms
  * 1000 - // + minor tweaks - 76.0814ms
  * 1000 - O2 optimisation - 12.7235ms
+ * 20000 - CUDA forces only, 2080 Ti - 12.5ms
 */
 
 namespace Graphics {
@@ -133,10 +135,13 @@ struct Config {
     float cameraSpeed = 0.001f;
     bool showTree = true;
     bool exportSnapshots = true;
+    bool useGpu = true;
     int exportEvery = 50;
     std::string exportFile = "simulation.hd5";
     bool useSeed = false;
     unsigned int seed = 0;
+    bool headless = false;
+    int steps = 0;
 };
 
 static bool parseInt(const char *value, int &out) {
@@ -184,6 +189,10 @@ static void printUsage(const char *exeName) {
               << "  --orbit-softening S      Softening length\n"
               << "  --global-dt S            Global dt\n"
               << "  --theta T                Barnes-Hut opening angle\n"
+              << "  --gpu                    Compute forces on the GPU (CUDA)\n"
+              << "  --no-gpu                 Compute forces on the CPU\n"
+              << "  --headless               Run without opening a window\n"
+              << "  --steps N                Stop after N iterations, required when headless\n"
               << "  --seed N                 Random seed (uint)\n"
               << "  --help                   Show this help\n";
 }
@@ -216,6 +225,14 @@ static bool parseArgs(int argc, char **argv, Config &config, bool &particleCount
             if (!parseFloat(argv[++i], config.globalDt)) return false;
         } else if (arg == "--theta" && i + 1 < argc) {
             if (!parseFloat(argv[++i], config.theta)) return false;
+        } else if (arg == "--gpu") {
+            config.useGpu = true;
+        } else if (arg == "--no-gpu") {
+            config.useGpu = false;
+        } else if (arg == "--headless") {
+            config.headless = true;
+        } else if (arg == "--steps" && i + 1 < argc) {
+            if (!parseInt(argv[++i], config.steps)) return false;
         } else if (arg == "--seed" && i + 1 < argc) {
             if (!parseUInt(argv[++i], config.seed)) return false;
             config.useSeed = true;
@@ -248,6 +265,7 @@ static std::unique_ptr<OctTree> computeForces(
     std::vector<std::shared_ptr<Particle>> &particles,
     float theta,
     float minimumScale,
+    bool useGpu,
     float &maxAcceleration,
     double *treeSeconds,
     double *forceSeconds
@@ -272,11 +290,31 @@ static std::unique_ptr<OctTree> computeForces(
 
     const auto forceStart = std::chrono::high_resolution_clock::now();
     maxAcceleration = 0.0f;
-    for (size_t i = 0; i < particles.size(); ++i) {
-        if (!particles[i]) continue;
-        applyGravitationalForce(particles[i], *tree, theta);
-        const float acc = fVector3::magnitude(particles[i]->getAcceleration());
-        maxAcceleration = std::max(maxAcceleration, acc);
+
+    bool computedOnGpu = false;
+#ifdef NBT_HAVE_CUDA
+    if (useGpu && Cuda::isAvailable()) {
+        std::vector<DeviceNode> nodes;
+        tree->flatten(nodes);
+        Cuda::resolveForces(
+            nodes,
+            particles,
+            theta,
+            Physics::GravityConstant,
+            Physics::SofteningSquared,
+            maxAcceleration
+        );
+        computedOnGpu = true;
+    }
+#endif
+
+    if (!computedOnGpu) {
+        for (size_t i = 0; i < particles.size(); ++i) {
+            if (!particles[i]) continue;
+            applyGravitationalForce(particles[i], *tree, theta);
+            const float acc = fVector3::magnitude(particles[i]->getAcceleration());
+            maxAcceleration = std::max(maxAcceleration, acc);
+        }
     }
     const auto forceEnd = std::chrono::high_resolution_clock::now();
     if (forceSeconds != nullptr) {
@@ -325,13 +363,32 @@ int main(int argc, char **argv) {
         std::cerr << "global-dt must be greater than 0.\n";
         return 1;
     }
+    if (config.headless && config.steps <= 0) {
+        std::cerr << "Headless runs need --steps greater than 0.\n";
+        return 1;
+    }
 
     Graphics::cameraRadius = config.cameraRadius;
     Graphics::cameraSpeed = config.cameraSpeed;
 
-    GLFWwindow *window = Graphics::initGraphics(config.windowWidth, config.windowHeight, config.projectionExtent);
-    if (window == nullptr) {
-        return -1;
+#ifdef NBT_HAVE_CUDA
+    if (config.useGpu) {
+        std::cout << Cuda::statusMessage() << std::endl;
+    } else {
+        std::cout << "GPU forces disabled; computing on the CPU." << std::endl;
+    }
+#else
+    if (config.useGpu) {
+        std::cout << "CUDA support is disabled at build time; forces run on the CPU." << std::endl;
+    }
+#endif
+
+    GLFWwindow *window = nullptr;
+    if (!config.headless) {
+        window = Graphics::initGraphics(config.windowWidth, config.windowHeight, config.projectionExtent);
+        if (window == nullptr) {
+            return -1;
+        }
     }
 
     double sumChrono = 0.0;
@@ -413,9 +470,12 @@ int main(int argc, char **argv) {
 
     double simulationTime = 0.0;
     float maxAccThisFrame = 0.0f;
-    computeForces(particles, theta, config.scale, maxAccThisFrame, nullptr, nullptr);
+    computeForces(particles, theta, config.scale, config.useGpu, maxAccThisFrame, nullptr, nullptr);
 
-    while (!glfwWindowShouldClose(window)) {
+    const int stepLimit = config.headless ? config.steps : 0;
+    while (true) {
+        if (window != nullptr && glfwWindowShouldClose(window)) break;
+        if (stepLimit > 0 && totalIterations >= stepLimit) break;
         totalIterations++;
         auto start = std::chrono::high_resolution_clock::now();
         for (int i = 0; i < particleCount; ++i) {
@@ -434,6 +494,7 @@ int main(int argc, char **argv) {
             particles,
             theta,
             config.scale,
+            config.useGpu,
             maxAccThisFrame,
             &treeElapsedSeconds,
             &forceElapsedSeconds
@@ -446,15 +507,17 @@ int main(int argc, char **argv) {
             particles[i]->kick(0.5f * globalDt);
         }
 
-        Graphics::updateCamera();
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        Graphics::renderParticles(particles);
-        if (config.showTree && tree) {
-            tree->drawOutline();
-        }
+        if (window != nullptr) {
+            Graphics::updateCamera();
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            Graphics::renderParticles(particles);
+            if (config.showTree && tree) {
+                tree->drawOutline();
+            }
 
-        glfwSwapBuffers(window);
-        glfwPollEvents();
+            glfwSwapBuffers(window);
+            glfwPollEvents();
+        }
 
         const float totalDtThisFrame = globalDt;
 
@@ -488,8 +551,10 @@ int main(int argc, char **argv) {
     std::cout << "Average force application time: " << (sumForceTime / static_cast<double>(totalIterations)) * 1000.0 << "ms" << std::endl;
     std::cout << "Average time per iteration: " << (sumChrono / static_cast<double>(totalIterations)) * 1000.0 << "ms" << std::endl;
 
-    glfwDestroyWindow(window);
-    glfwTerminate();
+    if (window != nullptr) {
+        glfwDestroyWindow(window);
+        glfwTerminate();
+    }
 
     return 0;
 }
