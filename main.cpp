@@ -26,7 +26,7 @@
  * 1000 - // + Hierarchical pseudos - 89.0132ms
  * 1000 - // + minor tweaks - 76.0814ms
  * 1000 - O2 optimisation - 12.7235ms
- * 20000 - CUDA forces only, 2080 Ti - 12.5ms
+ * 20000 - CUDA forces only, 2080 Ti - 8.3ms
 */
 
 namespace Graphics {

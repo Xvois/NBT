@@ -89,7 +89,7 @@ namespace {
         while (nodeIndex != -1) {
             const DeviceNode node = nodes[nodeIndex];
 
-            // Empty octant, nothing below it can contribute
+            // Only the terminator at the end of the array has no mass
             if (node.mass == 0) {
                 nodeIndex = node.next;
                 continue;
@@ -127,8 +127,9 @@ namespace {
                 continue;
             }
 
-            if (node.firstChild >= 0) {
-                nodeIndex = node.firstChild;
+            // Children sit directly after the node, so anything but the following index means they exist
+            if (node.next != nodeIndex + 1) {
+                nodeIndex += 1;
                 continue;
             }
 

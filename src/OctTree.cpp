@@ -50,13 +50,31 @@ void OctTree::flatten(std::vector<DeviceNode> &nodes) const {
     nodes.clear();
     flattenInto(nodes);
 
-    // A node whose successor lies past the array is the last thing the walk visits
-    const int end = static_cast<int>(nodes.size());
-    for (DeviceNode &node: nodes) {
-        if (node.next >= end) {
-            node.next = -1;
+    // Compact in place: drop the octants that hold nothing and patch each next once its subtree is closed
+    std::vector<std::pair<int, int>> open;
+    open.reserve(64);
+
+    int writeIndex = 0;
+    for (int index = 0; index < static_cast<int>(nodes.size()); ++index) {
+        const DeviceNode node = nodes[index];
+
+        if (node.mass > 0) {
+            nodes[writeIndex] = node;
+            nodes[writeIndex].next = -1;
+            open.emplace_back(node.next, writeIndex);
+            ++writeIndex;
+        }
+
+        while (!open.empty() && open.back().first == index + 1) {
+            nodes[open.back().second].next = writeIndex;
+            open.pop_back();
         }
     }
+
+    nodes.resize(writeIndex);
+
+    // Terminator, so a leaf can always point at the following index
+    nodes.push_back({0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, -1});
 }
 
 int OctTree::flattenInto(std::vector<DeviceNode> &nodes) const {
@@ -71,29 +89,8 @@ int OctTree::flattenInto(std::vector<DeviceNode> &nodes) const {
     node.pseudoY = 0.0f;
     node.pseudoZ = 0.0f;
     node.mass = 0;
-    node.firstChild = -1;
     node.next = -1;
     nodes.push_back(node);
-
-    // Children go straight after this node, which is what makes the preorder walk work
-    int previousChild = -1;
-    if (divided) {
-        nodes[index].firstChild = static_cast<int>(nodes.size());
-        for (const auto &child: children) {
-            const int childIndex = static_cast<int>(nodes.size());
-            child->flattenInto(nodes);
-            if (previousChild >= 0) {
-                nodes[previousChild].next = childIndex;
-            }
-            previousChild = childIndex;
-        }
-    }
-
-    const int next = static_cast<int>(nodes.size());
-    nodes[index].next = next;
-    if (previousChild >= 0) {
-        nodes[previousChild].next = next;
-    }
 
     // Same mass weighted centre as computePseudo, built bottom up while flattening
     int totalMass = 0;
@@ -101,16 +98,29 @@ int OctTree::flattenInto(std::vector<DeviceNode> &nodes) const {
     float weightedY = 0.0f;
     float weightedZ = 0.0f;
 
+    // Children go straight after this node, which is what makes the preorder walk work
+    int previousChild = -1;
     if (divided) {
-        int childIndex = nodes[index].firstChild;
-        for (int i = 0; i < 8 && childIndex >= 0; ++i) {
-            const DeviceNode &child = nodes[childIndex];
-            weightedX += child.pseudoX * static_cast<float>(child.mass);
-            weightedY += child.pseudoY * static_cast<float>(child.mass);
-            weightedZ += child.pseudoZ * static_cast<float>(child.mass);
-            totalMass += child.mass;
-            childIndex = child.next;
+        for (const auto &child: children) {
+            const int childIndex = static_cast<int>(nodes.size());
+            child->flattenInto(nodes);
+            if (previousChild >= 0) {
+                nodes[previousChild].next = childIndex;
+            }
+            previousChild = childIndex;
+
+            const DeviceNode &flatChild = nodes[childIndex];
+            weightedX += flatChild.pseudoX * static_cast<float>(flatChild.mass);
+            weightedY += flatChild.pseudoY * static_cast<float>(flatChild.mass);
+            weightedZ += flatChild.pseudoZ * static_cast<float>(flatChild.mass);
+            totalMass += flatChild.mass;
         }
+    }
+
+    const int next = static_cast<int>(nodes.size());
+    nodes[index].next = next;
+    if (previousChild >= 0) {
+        nodes[previousChild].next = next;
     }
 
     if (particle) {
