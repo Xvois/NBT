@@ -6,7 +6,7 @@
 #include <iostream>
 
 namespace {
-    constexpr int ThreadsPerBlock = 256;
+    constexpr int ThreadsPerBlock = 128;
 
     // Reused across steps, the tree and the particle count only change size rarely
     struct DeviceBuffers {
