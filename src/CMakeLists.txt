@@ -8,6 +8,7 @@ set(SOURCES
         Physics.cpp
         Dynamics.cpp
         GalaxyInitializer.cpp
+        Equilibrium.cpp
         Diagnostics.cpp
         Hdf5SnapshotWriter.cpp
 )

@@ -31,6 +31,18 @@ namespace DeviceTree {
     // Softened potential energy, every pair summed once
     bool potentialEnergy(const std::vector<std::shared_ptr<Particle>> &particles, float gravityConstant,
                          float softeningSquared, double &energy);
+
+    // The particles can instead stay on the device for the whole run, so a step never waits on the
+    // host: upload once, then kick, drift and forces there, and download only to write a snapshot.
+    bool upload(const std::vector<std::shared_ptr<Particle>> &particles);
+    bool download(std::vector<std::shared_ptr<Particle>> &particles);
+    bool uploadAccelerations(const std::vector<std::shared_ptr<Particle>> &particles);
+    // v += a * kick, then x += v * drift, as Particle::kick and Particle::drift do
+    void kickDrift(float kick, float drift);
+    // Forces on the device-held particles, with the root box and the momentum correction done there
+    Result residentForces(float minimumScale, float theta, float gravityConstant, float softeningSquared,
+                          bool momentumCorrection, float &maxAcceleration, Timing *timing = nullptr);
+    bool residentPotentialEnergy(float gravityConstant, float softeningSquared, double &energy);
 }
 
 #endif // NBT_DEVICETREE_H

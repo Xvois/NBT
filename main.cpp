@@ -18,6 +18,7 @@
 #include "GalaxyInitializer.h"
 #include "ForceKernel.h"
 #include "DeviceTree.h"
+#include "Equilibrium.h"
 #include "Dynamics.h"
 
 /*
@@ -149,6 +150,9 @@ struct Config {
     int haloParticles = 12000;
     bool haloPerGalaxy = false;
     bool cpuTree = false;
+    bool removeHalo = false;
+    float toomreQ = 1.5f;
+    float relaxTime = 0.0f;
     int exportEvery = 50;
     std::string exportFile = "simulation.hd5";
     bool useSeed = false;
@@ -217,6 +221,9 @@ static void printUsage(const char *exeName) {
               << "  --halo-particles N       Number of dark matter particles\n"
               << "  --halo-per-galaxy        Give every galaxy its own halo, scaled with its mass\n"
               << "  --cpu-tree               Build the tree on the CPU even when the GPU could\n"
+              << "  --toomre-q Q             Disc stability for the starting velocities (0 keeps the old cold start)\n"
+              << "  --remove-halo            Set the velocities with the halo, then run without it\n"
+              << "  --relax T                Run each galaxy alone for time T first, so it starts settled\n"
               << "  --headless               Run without opening a window\n"
               << "  --steps N                Stop after N iterations, required when headless\n"
               << "  --seed N                 Random seed (uint)\n"
@@ -277,6 +284,12 @@ static bool parseArgs(int argc, char **argv, Config &config, bool &particleCount
             if (!parseFloat(argv[++i], config.haloRadius)) return false;
         } else if (arg == "--halo-particles" && i + 1 < argc) {
             if (!parseInt(argv[++i], config.haloParticles)) return false;
+        } else if (arg == "--relax" && i + 1 < argc) {
+            if (!parseFloat(argv[++i], config.relaxTime)) return false;
+        } else if (arg == "--remove-halo") {
+            config.removeHalo = true;
+        } else if (arg == "--toomre-q" && i + 1 < argc) {
+            if (!parseFloat(argv[++i], config.toomreQ)) return false;
         } else if (arg == "--cpu-tree") {
             config.cpuTree = true;
         } else if (arg == "--halo-per-galaxy") {
@@ -536,15 +549,108 @@ int main(int argc, char **argv) {
 
     // Dark matter appended after the discs: one halo round the main galaxy, or one per galaxy that
     // moves with it, with the particle count scaled so every halo particle has the same mass
+    std::vector<Init::GalaxyLayout> layout;
+    for (const auto &c : centres) {
+        Init::GalaxyLayout g;
+        g.core = c.core;
+        g.discBegin = c.discBegin;
+        g.discEnd = c.discEnd;
+        g.axis = c.axis;
+        layout.push_back(g);
+    }
     if (config.haloPerGalaxy) {
-        for (const auto &c : centres) {
+        for (size_t k = 0; k < centres.size(); ++k) {
+            const auto &c = centres[k];
             const int count = static_cast<int>(std::lround(config.haloParticles * c.haloMass / config.haloMass));
+            layout[k].haloBegin = static_cast<int>(particles.size());
             Init::generateHalo(particles, count, c.haloMass, c.haloScaleRadius, c.haloRadius, gen, c.position,
                                c.velocity);
+            layout[k].haloEnd = static_cast<int>(particles.size());
         }
     } else {
+        if (!layout.empty()) layout[0].haloBegin = static_cast<int>(particles.size());
         Init::generateHalo(particles, config.haloParticles, config.haloMass, config.haloScaleRadius,
                            config.haloRadius, gen);
+        if (!layout.empty()) layout[0].haloEnd = static_cast<int>(particles.size());
+    }
+
+    // Velocities in equilibrium with the forces the particles actually feel: one force evaluation
+    // of the whole system, then circular speeds, a Toomre-stable dispersion and the halo's Jeans speeds
+    if (config.toomreQ > 0.0f) {
+        float maxAcc = 0.0f;
+        computeForces(particles, config.theta, config.scale, config.useGpu, false, false, maxAcc, nullptr, nullptr);
+        Init::equilibriumVelocities(particles, layout, config.toomreQ, gen);
+    }
+
+    // Let each galaxy settle on its own before the run starts. A disc drawn from smooth profiles is
+    // not yet the disc it becomes: it forms its bar and arms in the first few rotations. Running each
+    // galaxy alone in its own frame for --relax time units, then putting it back where it was, means
+    // the run opens on settled galaxies instead of on that transient.
+    if (config.relaxTime > 0.0f) {
+        const int relaxSteps = static_cast<int>(std::lround(config.relaxTime / config.globalDt));
+        for (const auto &g : layout) {
+            std::vector<std::shared_ptr<Particle>> galaxy;
+            galaxy.push_back(particles[g.core]);
+            for (int i = g.discBegin; i < g.discEnd; ++i) galaxy.push_back(particles[i]);
+            for (int i = g.haloBegin; i < g.haloEnd; ++i) galaxy.push_back(particles[i]);
+            const fVector3 centre = particles[g.core]->getPosition();
+            const fVector3 bulk = particles[g.core]->getVelocity();
+            for (auto &q : galaxy) {
+                q->setPosition(q->getPosition() - centre);
+                q->setVelocity(q->getVelocity() - bulk);
+            }
+            float maxAcc = 0.0f;
+            bool relaxed = false;
+#ifdef NBT_HAVE_CUDA
+            // on the device when it can, as the run itself is
+            if (config.useGpu && Cuda::isAvailable() && !config.cpuTree && DeviceTree::upload(galaxy)) {
+                const float dt = config.globalDt;
+                relaxed = DeviceTree::residentForces(config.scale, config.theta, Physics::GravityConstant,
+                                                     Physics::SofteningSquared, true, maxAcc) ==
+                          DeviceTree::Result::Done;
+                for (int step = 0; relaxed && step < relaxSteps; ++step) {
+                    DeviceTree::kickDrift(0.5f * dt, dt);
+                    relaxed = DeviceTree::residentForces(config.scale, config.theta, Physics::GravityConstant,
+                                                         Physics::SofteningSquared, true, maxAcc) ==
+                              DeviceTree::Result::Done;
+                    DeviceTree::kickDrift(0.5f * dt, 0.0f);
+                }
+                // the host copies are untouched until this download, so if the device keys ran out of
+                // depth the relaxation simply starts again on the host
+                if (relaxed) relaxed = DeviceTree::download(galaxy);
+            }
+#endif
+            if (!relaxed) {
+                computeForces(galaxy, config.theta, config.scale, config.useGpu, true, false, maxAcc, nullptr, nullptr);
+                for (int step = 0; step < relaxSteps; ++step) {
+                    for (auto &q : galaxy) q->kick(0.5f * config.globalDt);
+                    for (auto &q : galaxy) q->drift(config.globalDt);
+                    computeForces(galaxy, config.theta, config.scale, config.useGpu, true, false, maxAcc, nullptr, nullptr);
+                    for (auto &q : galaxy) q->kick(0.5f * config.globalDt);
+                }
+            }
+            // back in place, with the core's frame restored: the galaxy keeps its orbit
+            fVector3 com(0.0f, 0.0f, 0.0f), mom(0.0f, 0.0f, 0.0f);
+            double mass = 0.0;
+            for (auto &q : galaxy) {
+                com += q->getPosition() * static_cast<float>(q->getMass());
+                mom += q->getVelocity() * static_cast<float>(q->getMass());
+                mass += q->getMass();
+            }
+            com = com / static_cast<float>(mass);
+            mom = mom / static_cast<float>(mass);
+            for (auto &q : galaxy) {
+                q->setPosition(q->getPosition() - com + centre);
+                q->setVelocity(q->getVelocity() - mom + bulk);
+            }
+        }
+    }
+
+    // The same stars at the same speeds, with the halo taken away after they were set up
+    if (config.removeHalo) {
+        particles.erase(std::remove_if(particles.begin(), particles.end(),
+                                       [](const std::shared_ptr<Particle> &p) { return p->isDark(); }),
+                        particles.end());
     }
     const int particleCount = static_cast<int>(particles.size());
 
@@ -572,8 +678,38 @@ int main(int argc, char **argv) {
     double simulationTime = 0.0;
     float maxAccThisFrame = 0.0f;
     const bool needHostTree = config.cpuTree || (window != nullptr && config.showTree);
-    computeForces(particles, theta, config.scale, config.useGpu, config.momentumCorrection, needHostTree,
-                  maxAccThisFrame, nullptr, nullptr);
+
+    // Headless GPU runs keep the particles on the device: the host only picks the time step and
+    // fetches the state when a snapshot is due, so the card is never left waiting on the CPU
+    bool resident = false;
+#ifdef NBT_HAVE_CUDA
+    resident = config.useGpu && Cuda::isAvailable() && !needHostTree && window == nullptr &&
+               DeviceTree::upload(particles);
+#endif
+    const auto stepForces = [&](double *treeSeconds, double *forceSeconds) {
+#ifdef NBT_HAVE_CUDA
+        if (resident) {
+            DeviceTree::Timing timing;
+            const auto result = DeviceTree::residentForces(config.scale, theta, Physics::GravityConstant,
+                                                           Physics::SofteningSquared, config.momentumCorrection,
+                                                           maxAccThisFrame, &timing);
+            if (result == DeviceTree::Result::Done) {
+                if (treeSeconds != nullptr) *treeSeconds = (timing.pack + timing.build) / 1000.0;
+                if (forceSeconds != nullptr) *forceSeconds = timing.walk / 1000.0;
+                return;
+            }
+            // two particles too close for the device keys: this step's tree is built on the host
+            DeviceTree::download(particles);
+            computeForces(particles, theta, config.scale, config.useGpu, config.momentumCorrection, true,
+                          maxAccThisFrame, treeSeconds, forceSeconds);
+            DeviceTree::uploadAccelerations(particles);
+            return;
+        }
+#endif
+        computeForces(particles, theta, config.scale, config.useGpu, config.momentumCorrection, needHostTree,
+                      maxAccThisFrame, treeSeconds, forceSeconds);
+    };
+    stepForces(nullptr, nullptr);
 
     const int stepLimit = config.headless ? config.steps : 0;
     while (true) {
@@ -590,36 +726,45 @@ int main(int argc, char **argv) {
         }
 
         auto start = std::chrono::high_resolution_clock::now();
-        for (int i = 0; i < particleCount; ++i) {
-            if (!particles[i]) continue;
-            particles[i]->kick(0.5f * dt);
-        }
-
-        for (int i = 0; i < particleCount; ++i) {
-            if (!particles[i]) continue;
-            particles[i]->drift(dt);
-        }
-
         double treeElapsedSeconds = 0.0;
         double forceElapsedSeconds = 0.0;
-        std::unique_ptr<OctTree> tree = computeForces(
-            particles,
-            theta,
-            config.scale,
-            config.useGpu,
-            config.momentumCorrection,
-            needHostTree,
-            maxAccThisFrame,
-            &treeElapsedSeconds,
-            &forceElapsedSeconds
-        );
+        std::unique_ptr<OctTree> tree;
+        if (resident) {
+#ifdef NBT_HAVE_CUDA
+            DeviceTree::kickDrift(0.5f * dt, dt);
+            stepForces(&treeElapsedSeconds, &forceElapsedSeconds);
+            DeviceTree::kickDrift(0.5f * dt, 0.0f);
+#endif
+        } else {
+            for (int i = 0; i < particleCount; ++i) {
+                if (!particles[i]) continue;
+                particles[i]->kick(0.5f * dt);
+            }
+
+            for (int i = 0; i < particleCount; ++i) {
+                if (!particles[i]) continue;
+                particles[i]->drift(dt);
+            }
+
+            tree = computeForces(
+                particles,
+                theta,
+                config.scale,
+                config.useGpu,
+                config.momentumCorrection,
+                needHostTree,
+                maxAccThisFrame,
+                &treeElapsedSeconds,
+                &forceElapsedSeconds
+            );
+
+            for (int i = 0; i < particleCount; ++i) {
+                if (!particles[i]) continue;
+                particles[i]->kick(0.5f * dt);
+            }
+        }
         sumTreeTime += treeElapsedSeconds;
         sumForceTime += forceElapsedSeconds;
-
-        for (int i = 0; i < particleCount; ++i) {
-            if (!particles[i]) continue;
-            particles[i]->kick(0.5f * dt);
-        }
 
         if (window != nullptr) {
             Graphics::updateCamera();
@@ -643,6 +788,9 @@ int main(int argc, char **argv) {
 
         if (snapshotWriter && snapshotWriter->isEnabled() && (totalIterations % config.exportEvery == 0)) {
             const auto exportStart = std::chrono::high_resolution_clock::now();
+#ifdef NBT_HAVE_CUDA
+            if (resident) DeviceTree::download(particles);
+#endif
             const Diagnostics::SystemDiagnostics diagnostics =
                 snapshotDiagnostics(particles, config.useGpu, diagnosticsSofteningSquared);
 

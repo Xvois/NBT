@@ -15,6 +15,9 @@ struct GalaxyCentre {
     float haloMass;
     float haloScaleRadius;
     float haloRadius;
+    fVector3 axis;             // spin axis of the disc
+    int core = -1;             // index of the core particle
+    int discBegin = 0, discEnd = 0;
 };
 
 // Populate `particles` (already sized) with a central core at index 0 and

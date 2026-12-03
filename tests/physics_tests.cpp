@@ -1,8 +1,8 @@
 // Physics tests for the NBT integrator and tree force.
 //
 // Every test builds its own system, runs the same leapfrog loop the simulation runs, and reports
-// a number that can be compared against a limit. Nothing here depends on the GPU, so the tree
-// results can be checked against direct summation on the same machine.
+// a number that can be compared against a limit. With --gpu the forces and the energy sums go
+// through the same device code the simulation uses: the tree is built and walked on the GPU.
 //
 //   nbt_tests [test-name]
 //
@@ -25,6 +25,7 @@
 #include <OctTree.h>
 
 #ifdef NBT_HAVE_CUDA
+#include <DeviceTree.h>
 #include <ForceKernel.h>
 #endif
 
@@ -91,9 +92,20 @@ namespace {
         for (const auto &particle: particles) {
             if (particle) particle->zeroAcceleration();
         }
-        const auto tree = buildTree(particles, minimumScale);
-
         bool computedOnGpu = false;
+#ifdef NBT_HAVE_CUDA
+        if (useGpu && Cuda::isAvailable()) {
+            float maxAcceleration = 0.0f;
+            computedOnGpu = DeviceTree::resolveForces(particles, treeScale(particles, minimumScale), theta, Gravity,
+                                                      SofteningSquared, maxAcceleration) ==
+                            DeviceTree::Result::Done;
+        }
+#endif
+        if (computedOnGpu) {
+            if (removeNet) Dynamics::removeNetAcceleration(particles);
+            return;
+        }
+        const auto tree = buildTree(particles, minimumScale);
 #ifdef NBT_HAVE_CUDA
         if (useGpu && Cuda::isAvailable()) {
             std::vector<DeviceNode> nodes;
@@ -112,8 +124,16 @@ namespace {
     }
 
     Sample sample(const ParticleList &particles, const double time) {
+        // the pair sum for the potential is O(N^2): on the GPU when the tests run there
+        double potential = 0.0;
+        bool onGpu = false;
+#ifdef NBT_HAVE_CUDA
+        onGpu = useGpu && Cuda::isAvailable() &&
+                DeviceTree::potentialEnergy(particles, Gravity, SofteningSquared, potential);
+#endif
         const Diagnostics::SystemDiagnostics diagnostics =
-                Diagnostics::computeSystemDiagnostics(particles, Gravity, SofteningSquared);
+                onGpu ? Diagnostics::computeSystemDiagnostics(particles, Gravity, SofteningSquared, &potential)
+                      : Diagnostics::computeSystemDiagnostics(particles, Gravity, SofteningSquared);
         Sample result;
         result.time = time;
         result.energy = diagnostics.totalEnergy;
@@ -309,7 +329,8 @@ namespace {
         ParticleList particles = buildGalaxies(count, 7u, 4000.0f);
         printf("%-8s %-10s %-14s %-14s %-14s\n", "steps", "ms/step", "dE/E", "|P| drift", "net accel");
         for (const int steps: {10, 50}) {
-            ParticleList copy = particles;
+            ParticleList copy;   // a copy of the particles, not of the pointers to them
+            for (const auto &particle: particles) copy.push_back(std::make_shared<Particle>(*particle));
             const Sample start = sample(copy, 0.0);
             const auto begin = std::chrono::steady_clock::now();
             const Drift drift = integrate(copy, 0.2f, 0.02f, steps, steps, false, true);

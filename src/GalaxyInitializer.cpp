@@ -201,7 +201,12 @@ void generateGalaxies(
         particles[idx] = std::make_shared<Particle>(smbhPos, smbhVel, galaxyCoreMass);
         ++idx;
         if (centres != nullptr) {
-            centres->push_back({smbhPos, smbhVel, galaxyHaloMass, galaxyHaloScaleRadius, galaxyHaloRadius});
+            GalaxyCentre c{smbhPos, smbhVel, galaxyHaloMass, galaxyHaloScaleRadius, galaxyHaloRadius};
+            c.axis = fVector3::cross(u, v);
+            c.core = idx - 1;
+            c.discBegin = idx;
+            c.discEnd = std::min(idx + countForThisGalaxy, totalParticles);
+            centres->push_back(c);
         }
 
         float perGalaxyDiskMassTotal = static_cast<float>(countForThisGalaxy * galaxyParticleMass);

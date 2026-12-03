@@ -45,6 +45,8 @@ add_executable(NBT main.cpp
         src/OctTree.cpp
         src/Physics.cpp
         src/GalaxyInitializer.cpp
+        include/Equilibrium.h
+        src/Equilibrium.cpp
         include/Diagnostics.h
         src/Diagnostics.cpp
         include/Hdf5SnapshotWriter.h

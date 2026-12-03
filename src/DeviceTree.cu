@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <vector>
 
@@ -39,6 +40,7 @@ bool reserve(T *&buffer, size_t &capacity, const size_t needed) {
 
 struct Buffers {
     float4 *posMass = nullptr; size_t posMassCap = 0;          // x, y, z, mass, original order
+    float4 *hostIn = nullptr; size_t hostInCap = 0;            // the same, uploaded for one call
     uint64_t *keys = nullptr; size_t keysCap = 0;
     uint64_t *keysSorted = nullptr; size_t keysSortedCap = 0;
     int *order = nullptr; size_t orderCap = 0;
@@ -55,7 +57,14 @@ struct Buffers {
     int *flags = nullptr; size_t flagsCap = 0;
     double *energy = nullptr; size_t energyCap = 0;
     char *scratch = nullptr; size_t scratchCap = 0;
+    float *accMag = nullptr; size_t accMagCap = 0;             // |a| per particle, original order
+    float4 *vel = nullptr; size_t velCap = 0;                   // velocities, when the state lives here
+    double *sums = nullptr; size_t sumsCap = 0;                 // three reduction results
+    float *maxOut = nullptr; size_t maxOutCap = 0;              // one reduction result
+    unsigned int *maxBits = nullptr; size_t maxBitsCap = 0;     // max |coordinate|, as float bits
     int nodeCount = 0;                                          // without the terminator
+    int resident = 0;                                           // particles held on the device, 0 if none
+    double residentMass = 0.0;
 };
 Buffers b;
 std::vector<float4> hostPosMass;
@@ -174,32 +183,32 @@ __global__ void nodesKernel(const uint64_t *keys, const float4 *sorted, const lo
 
 // Same walk and the same arithmetic as resolveForcesKernel in ForceKernel.cu, run in key order
 // so neighbouring threads walk nearly the same nodes
+// One warp walks the tree together. The particles are in key order, so the 32 in a warp sit close
+// together and mostly want the same nodes. A node is opened when any lane needs it opened, so every
+// lane follows the same path, loads the same node and never waits on a lane that went elsewhere.
+// A lane that would have taken a node whole gets its children instead: its force is summed from
+// smaller boxes and is never less accurate than its own opening test asks for.
 __global__ void walkKernel(const DeviceNode *nodes, const float4 *sorted, const int *order, float3 *accelerations,
-                           int n, float thetaSquare, float gravityConstant, float softeningSquared) {
+                           float *magnitudes, int n, float thetaSquare, float gravityConstant,
+                           float softeningSquared) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const float4 p = sorted[i];
+    const bool active = i < n;
+    const float4 p = sorted[active ? i : n - 1];
     float ax = 0.0f, ay = 0.0f, az = 0.0f;
     int k = 0;
     while (k != -1) {
         const DeviceNode node = nodes[k];
         if (node.mass == 0) { k = node.next; continue; }
-        const bool contains = p.x >= node.minX && p.x <= node.minX + node.size &&
-                              p.y >= node.minY && p.y <= node.minY + node.size &&
-                              p.z >= node.minZ && p.z <= node.minZ + node.size;
         const float dx = node.pseudoX - p.x, dy = node.pseudoY - p.y, dz = node.pseudoZ - p.z;
         const float d2 = dx * dx + dy * dy + dz * dz;
-        const float quotientSquare = (node.size * node.size) / d2;
-        if (!contains && quotientSquare < thetaSquare) {
-            if (d2 > 0.0f) {
-                const float inv = 1.0f / sqrtf(d2 + softeningSquared);
-                const float s = gravityConstant * static_cast<float>(node.mass) * inv * inv * inv;
-                ax += dx * s; ay += dy * s; az += dz * s;
-            }
-            k = node.next;
-            continue;
+        const bool leaf = node.next == k + 1;
+        if (!leaf) {
+            const bool contains = p.x >= node.minX && p.x <= node.minX + node.size &&
+                                  p.y >= node.minY && p.y <= node.minY + node.size &&
+                                  p.z >= node.minZ && p.z <= node.minZ + node.size;
+            const bool open = contains || !((node.size * node.size) / d2 < thetaSquare);
+            if (__any_sync(0xffffffffu, active && open)) { k += 1; continue; }
         }
-        if (node.next != k + 1) { k += 1; continue; }
         if (d2 > 0.0f) {
             const float inv = 1.0f / sqrtf(d2 + softeningSquared);
             const float s = gravityConstant * static_cast<float>(node.mass) * inv * inv * inv;
@@ -207,11 +216,58 @@ __global__ void walkKernel(const DeviceNode *nodes, const float4 *sorted, const 
         }
         k = node.next;
     }
-    accelerations[order[i]] = make_float3(ax, ay, az);
+    if (active) {
+        accelerations[order[i]] = make_float3(ax, ay, az);
+        magnitudes[order[i]] = sqrtf(ax * ax + ay * ay + az * az);
+    }
 }
 
-// Each thread sums one particle against all others in tiles from shared memory; the pair sum
-// runs in float like the forces, the running total in double
+// Largest |coordinate| of the particles, for the root box. Non-negative floats order like their bits.
+__global__ void maxAbsKernel(const float4 *p, unsigned int *bits, int n) {
+    __shared__ float block[Block];
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    float m = 0.0f;
+    if (i < n) m = fmaxf(fabsf(p[i].x), fmaxf(fabsf(p[i].y), fabsf(p[i].z)));
+    block[threadIdx.x] = m;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) block[threadIdx.x] = fmaxf(block[threadIdx.x], block[threadIdx.x + stride]);
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) atomicMax(bits, __float_as_uint(block[0]));
+}
+
+__global__ void momentKernel(const float4 *p, const float3 *a, double *mx, double *my, double *mz, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const double m = p[i].w;
+    mx[i] = m * a[i].x;
+    my[i] = m * a[i].y;
+    mz[i] = m * a[i].z;
+}
+
+__global__ void shiftKernel(float3 *a, int n, float sx, float sy, float sz) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    a[i] = make_float3(a[i].x - sx, a[i].y - sy, a[i].z - sz);
+}
+
+// Leapfrog pieces, the same arithmetic as Particle::kick and Particle::drift
+__global__ void kickDriftKernel(float4 *p, float4 *v, const float3 *a, int n, float kick, float drift) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float4 vi = v[i];
+    if (kick != 0.0f) {
+        vi.x = vi.x + a[i].x * kick; vi.y = vi.y + a[i].y * kick; vi.z = vi.z + a[i].z * kick;
+        v[i] = vi;
+    }
+    if (drift != 0.0f) {
+        float4 pi = p[i];
+        pi.x = pi.x + vi.x * drift; pi.y = pi.y + vi.y * drift; pi.z = pi.z + vi.z * drift;
+        p[i] = pi;
+    }
+}
+
 __global__ void energyKernel(const float4 *p, double *perParticle, int n, float softeningSquared) {
     __shared__ float4 tile[Block];
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -248,87 +304,133 @@ void pack(const std::vector<std::shared_ptr<Particle>> &particles) {
         hostPosMass[i] = make_float4(q.x, q.y, q.z, static_cast<float>(particles[i]->getMass()));
     }
 }
-}  // namespace
 
-DeviceTree::Result DeviceTree::resolveForces(std::vector<std::shared_ptr<Particle>> &particles, float treeScale,
-                                             float theta, float gravityConstant, float softeningSquared,
-                                             float &maxAcceleration, Timing *timing) {
-    using clock = std::chrono::high_resolution_clock;
-    const int n = static_cast<int>(particles.size());
-    if (n == 0) return Result::Done;
-    auto t0 = clock::now();
-    pack(particles);
-    if (!reserve(b.posMass, b.posMassCap, n) || !reserve(b.keys, b.keysCap, n) ||
-        !reserve(b.keysSorted, b.keysSortedCap, n) || !reserve(b.order, b.orderCap, n) ||
-        !reserve(b.orderSorted, b.orderSortedCap, n) || !reserve(b.sorted, b.sortedCap, n) ||
-        !reserve(b.counts, b.countsCap, n) || !reserve(b.offsets, b.offsetsCap, n) ||
-        !reserve(b.massSum, b.massSumCap, n) || !reserve(b.momentX, b.momentXCap, n) ||
-        !reserve(b.momentY, b.momentYCap, n) || !reserve(b.momentZ, b.momentZCap, n) ||
-        !reserve(b.accelerations, b.accelerationsCap, n) || !reserve(b.flags, b.flagsCap, 1)) {
-        std::cerr << "Device tree: could not allocate buffers" << std::endl;
-        return Result::Failed;
-    }
-    if (!check(cudaMemcpy(b.posMass, hostPosMass.data(), n * sizeof(float4), cudaMemcpyHostToDevice), "upload"))
-        return Result::Failed;
-    auto t1 = clock::now();
+bool reserveAll(int n) {
+    return reserve(b.keys, b.keysCap, n) && reserve(b.keysSorted, b.keysSortedCap, n) &&
+           reserve(b.order, b.orderCap, n) && reserve(b.orderSorted, b.orderSortedCap, n) &&
+           reserve(b.sorted, b.sortedCap, n) && reserve(b.counts, b.countsCap, n) &&
+           reserve(b.offsets, b.offsetsCap, n) && reserve(b.massSum, b.massSumCap, n) &&
+           reserve(b.momentX, b.momentXCap, n) && reserve(b.momentY, b.momentYCap, n) &&
+           reserve(b.momentZ, b.momentZCap, n) && reserve(b.accelerations, b.accelerationsCap, n) &&
+           reserve(b.accMag, b.accMagCap, n) && reserve(b.flags, b.flagsCap, 1) &&
+           reserve(b.sums, b.sumsCap, 3) && reserve(b.maxOut, b.maxOutCap, 1) && reserve(b.maxBits, b.maxBitsCap, 1);
+}
 
+using Clock = std::chrono::high_resolution_clock;
+double ms(Clock::time_point a, Clock::time_point z) { return std::chrono::duration<double, std::milli>(z - a).count(); }
+
+// Tree and walk for the positions in `positions` (original order). Accelerations and their sizes are
+// left in b.accelerations and b.accMag, in the same order. The only host waits are the node count and
+// the depth check, a few bytes each.
+DeviceTree::Result forcesOnDevice(const float4 *positions, int n, float treeScale, float theta,
+                                  float gravityConstant, float softeningSquared, double &buildMs, double &walkMs) {
+    using Result = DeviceTree::Result;
+    const auto t1 = Clock::now();
     const int grid = (n + Block - 1) / Block;
     const float lo = -treeScale, rootSize = 2.0f * treeScale;
-    keysKernel<<<grid, Block>>>(b.posMass, b.keys, b.order, n, lo, 1.0f / rootSize);
+    keysKernel<<<grid, Block>>>(positions, b.keys, b.order, n, lo, 1.0f / rootSize);
 
-    // scratch for the sort and the scans, sized for the largest of them
-    size_t sortBytes = 0, scanBytes = 0, scanBytesD = 0, scanBytesL = 0;
+    // scratch for the sort, the scans and the reductions, sized for the largest of them
+    size_t sortBytes = 0, scanBytes = 0, scanBytesD = 0, scanBytesL = 0, sumBytes = 0, maxBytes = 0;
     cub::DeviceRadixSort::SortPairs(nullptr, sortBytes, b.keys, b.keysSorted, b.order, b.orderSorted, n, 0, 63);
     cub::DeviceScan::ExclusiveSum(nullptr, scanBytes, b.counts, b.offsets, n);
     cub::DeviceScan::InclusiveSum(nullptr, scanBytesD, b.momentX, b.momentX, n);
     cub::DeviceScan::InclusiveSum(nullptr, scanBytesL, b.massSum, b.massSum, n);
-    size_t scratchBytes = std::max(std::max(sortBytes, scanBytes), std::max(scanBytesD, scanBytesL));
+    cub::DeviceReduce::Sum(nullptr, sumBytes, b.momentX, b.sums, n);
+    cub::DeviceReduce::Max(nullptr, maxBytes, b.accMag, b.maxOut, n);
+    const size_t scratchBytes = std::max({sortBytes, scanBytes, scanBytesD, scanBytesL, sumBytes, maxBytes});
     if (!reserve(b.scratch, b.scratchCap, scratchBytes)) return Result::Failed;
+    size_t bytes = scratchBytes;
 
-    cub::DeviceRadixSort::SortPairs(b.scratch, scratchBytes, b.keys, b.keysSorted, b.order, b.orderSorted, n, 0, 63);
-    countKernel<<<grid, Block>>>(b.keysSorted, b.orderSorted, b.posMass, b.sorted, b.momentX, b.momentY, b.momentZ,
+    cub::DeviceRadixSort::SortPairs(b.scratch, bytes, b.keys, b.keysSorted, b.order, b.orderSorted, n, 0, 63);
+    countKernel<<<grid, Block>>>(b.keysSorted, b.orderSorted, positions, b.sorted, b.momentX, b.momentY, b.momentZ,
                                  b.massSum, b.counts, n);
-    cub::DeviceScan::ExclusiveSum(b.scratch, scratchBytes, b.counts, b.offsets, n);
-    cub::DeviceScan::InclusiveSum(b.scratch, scratchBytes, b.massSum, b.massSum, n);
-    cub::DeviceScan::InclusiveSum(b.scratch, scratchBytes, b.momentX, b.momentX, n);
-    cub::DeviceScan::InclusiveSum(b.scratch, scratchBytes, b.momentY, b.momentY, n);
-    cub::DeviceScan::InclusiveSum(b.scratch, scratchBytes, b.momentZ, b.momentZ, n);
+    bytes = scratchBytes;
+    cub::DeviceScan::ExclusiveSum(b.scratch, bytes, b.counts, b.offsets, n);
+    bytes = scratchBytes;
+    cub::DeviceScan::InclusiveSum(b.scratch, bytes, b.massSum, b.massSum, n);
+    for (double *moment : {b.momentX, b.momentY, b.momentZ}) {
+        bytes = scratchBytes;
+        cub::DeviceScan::InclusiveSum(b.scratch, bytes, moment, moment, n);
+    }
 
-    int lastOffset = 0, lastCount = 0;
-    cudaMemcpy(&lastOffset, b.offsets + n - 1, sizeof(int), cudaMemcpyDeviceToHost);
-    cudaMemcpy(&lastCount, b.counts + n - 1, sizeof(int), cudaMemcpyDeviceToHost);
-    const int total = lastOffset + lastCount;
+    int last[2] = {0, 0};
+    cudaMemcpy(&last[0], b.offsets + n - 1, sizeof(int), cudaMemcpyDeviceToHost);
+    cudaMemcpy(&last[1], b.counts + n - 1, sizeof(int), cudaMemcpyDeviceToHost);
+    const int total = last[0] + last[1];
     if (!reserve(b.nodes, b.nodesCap, static_cast<size_t>(total) + 1)) return Result::Failed;
     b.nodeCount = total;
-    cudaMemset(b.flags, 0, sizeof(int));
+    cudaMemsetAsync(b.flags, 0, sizeof(int));
     nodesKernel<<<grid, Block>>>(b.keysSorted, b.sorted, b.massSum, b.momentX, b.momentY, b.momentZ, b.counts,
                                  b.offsets, b.nodes, b.flags, n, total, lo, rootSize);
     int unsplit = 0;
     if (!check(cudaMemcpy(&unsplit, b.flags, sizeof(int), cudaMemcpyDeviceToHost), "tree build")) return Result::Failed;
     if (unsplit > 0) return Result::TooDeep;
-    auto t2 = clock::now();
+    const auto t2 = Clock::now();
 
-    walkKernel<<<(n + 127) / 128, 128>>>(b.nodes, b.sorted, b.orderSorted, b.accelerations, n, theta * theta,
-                                         gravityConstant, softeningSquared);
+    walkKernel<<<(n + 127) / 128, 128>>>(b.nodes, b.sorted, b.orderSorted, b.accelerations, b.accMag, n,
+                                         theta * theta, gravityConstant, softeningSquared);
+    if (!check(cudaGetLastError(), "force walk")) return Result::Failed;
+    buildMs += ms(t1, t2);
+    walkMs += ms(t2, Clock::now());   // launch only; the wait lands on the next copy
+    return Result::Done;
+}
+
+bool reduceMax(float &value, int n) {
+    size_t bytes = b.scratchCap;
+    cub::DeviceReduce::Max(b.scratch, bytes, b.accMag, b.maxOut, n);
+    return check(cudaMemcpy(&value, b.maxOut, sizeof(float), cudaMemcpyDeviceToHost), "max acceleration");
+}
+
+double potentialFrom(const float4 *positions, int n, float gravityConstant, float softeningSquared, bool &ok) {
+    ok = reserve(b.energy, b.energyCap, n);
+    if (!ok) return 0.0;
+    energyKernel<<<(n + Block - 1) / Block, Block>>>(positions, b.energy, n, softeningSquared);
+    std::vector<double> perParticle(n);
+    ok = check(cudaMemcpy(perParticle.data(), b.energy, n * sizeof(double), cudaMemcpyDeviceToHost), "energy");
+    double sum = 0.0;
+    for (double v : perParticle) sum += v;
+    // every pair was counted from both ends
+    return -0.5 * static_cast<double>(gravityConstant) * sum;
+}
+}  // namespace
+
+DeviceTree::Result DeviceTree::resolveForces(std::vector<std::shared_ptr<Particle>> &particles, float treeScale,
+                                             float theta, float gravityConstant, float softeningSquared,
+                                             float &maxAcceleration, Timing *timing) {
+    const int n = static_cast<int>(particles.size());
+    if (n == 0) return Result::Done;
+    const auto t0 = Clock::now();
+    pack(particles);
+    if (!reserve(b.hostIn, b.hostInCap, n) || !reserveAll(n)) {
+        std::cerr << "Device tree: could not allocate buffers" << std::endl;
+        return Result::Failed;
+    }
+    if (!check(cudaMemcpy(b.hostIn, hostPosMass.data(), n * sizeof(float4), cudaMemcpyHostToDevice), "upload"))
+        return Result::Failed;
+    const auto t1 = Clock::now();
+    double buildMs = 0.0, walkMs = 0.0;
+    const Result result = forcesOnDevice(b.hostIn, n, treeScale, theta, gravityConstant, softeningSquared, buildMs,
+                                         walkMs);
+    if (result != Result::Done) return result;
+    const auto t2 = Clock::now();
     hostAccelerations.resize(n);
     if (!check(cudaMemcpy(hostAccelerations.data(), b.accelerations, n * sizeof(float3), cudaMemcpyDeviceToHost),
                "force walk"))
         return Result::Failed;
-    auto t3 = clock::now();
-
+    const auto t3 = Clock::now();
     for (int i = 0; i < n; ++i) {
         const float3 a = hostAccelerations[i];
         particles[i]->setAcceleration(fVector3(a.x, a.y, a.z));
         maxAcceleration = std::max(maxAcceleration, sqrtf(a.x * a.x + a.y * a.y + a.z * a.z));
     }
-    auto t4 = clock::now();
+    const auto t4 = Clock::now();
     if (timing) {
-        const auto ms = [](auto a, auto z) { return std::chrono::duration<double, std::milli>(z - a).count(); };
         timing->pack += ms(t0, t1);
-        timing->build += ms(t1, t2);
-        timing->walk += ms(t2, t3);
+        timing->build += buildMs;
+        timing->walk += walkMs + ms(t2, t3);
         timing->unpack += ms(t3, t4);
-        timing->nodes = total;
+        timing->nodes = b.nodeCount;
         ++timing->calls;
     }
     return Result::Done;
@@ -346,18 +448,132 @@ bool DeviceTree::potentialEnergy(const std::vector<std::shared_ptr<Particle>> &p
     const int n = static_cast<int>(particles.size());
     if (n == 0) { energy = 0.0; return true; }
     pack(particles);
-    if (!reserve(b.posMass, b.posMassCap, n) || !reserve(b.energy, b.energyCap, n)) return false;
-    if (!check(cudaMemcpy(b.posMass, hostPosMass.data(), n * sizeof(float4), cudaMemcpyHostToDevice), "upload"))
+    if (!reserve(b.hostIn, b.hostInCap, n)) return false;
+    if (!check(cudaMemcpy(b.hostIn, hostPosMass.data(), n * sizeof(float4), cudaMemcpyHostToDevice), "upload"))
         return false;
-    energyKernel<<<(n + Block - 1) / Block, Block>>>(b.posMass, b.energy, n, softeningSquared);
-    std::vector<double> perParticle(n);
-    if (!check(cudaMemcpy(perParticle.data(), b.energy, n * sizeof(double), cudaMemcpyDeviceToHost), "energy"))
+    bool ok = false;
+    energy = potentialFrom(b.hostIn, n, gravityConstant, softeningSquared, ok);
+    return ok;
+}
+
+// ---- the particles kept on the device between steps -------------------------------------------
+
+bool DeviceTree::upload(const std::vector<std::shared_ptr<Particle>> &particles) {
+    const int n = static_cast<int>(particles.size());
+    b.resident = 0;
+    if (n == 0 || !reserve(b.posMass, b.posMassCap, n) || !reserve(b.vel, b.velCap, n) || !reserveAll(n)) return false;
+    pack(particles);
+    std::vector<float4> velocities(n);
+    std::vector<float3> accelerations(n);
+    double mass = 0.0;
+    for (int i = 0; i < n; ++i) {
+        const fVector3 v = particles[i]->getVelocity();
+        const fVector3 a = particles[i]->getAcceleration();
+        velocities[i] = make_float4(v.x, v.y, v.z, 0.0f);
+        accelerations[i] = make_float3(a.x, a.y, a.z);
+        mass += static_cast<double>(particles[i]->getMass());
+    }
+    if (!check(cudaMemcpy(b.posMass, hostPosMass.data(), n * sizeof(float4), cudaMemcpyHostToDevice), "upload") ||
+        !check(cudaMemcpy(b.vel, velocities.data(), n * sizeof(float4), cudaMemcpyHostToDevice), "upload") ||
+        !check(cudaMemcpy(b.accelerations, accelerations.data(), n * sizeof(float3), cudaMemcpyHostToDevice),
+               "upload"))
         return false;
-    double sum = 0.0;
-    for (double v : perParticle) sum += v;
-    // every pair was counted from both ends
-    energy = -0.5 * static_cast<double>(gravityConstant) * sum;
+    b.resident = n;
+    b.residentMass = mass;
     return true;
+}
+
+bool DeviceTree::uploadAccelerations(const std::vector<std::shared_ptr<Particle>> &particles) {
+    const int n = b.resident;
+    if (n == 0 || static_cast<int>(particles.size()) != n) return false;
+    hostAccelerations.resize(n);
+    for (int i = 0; i < n; ++i) {
+        const fVector3 a = particles[i]->getAcceleration();
+        hostAccelerations[i] = make_float3(a.x, a.y, a.z);
+    }
+    return check(cudaMemcpy(b.accelerations, hostAccelerations.data(), n * sizeof(float3), cudaMemcpyHostToDevice),
+                 "upload");
+}
+
+bool DeviceTree::download(std::vector<std::shared_ptr<Particle>> &particles) {
+    const int n = b.resident;
+    if (n == 0 || static_cast<int>(particles.size()) != n) return false;
+    std::vector<float4> velocities(n);
+    hostPosMass.resize(n);
+    hostAccelerations.resize(n);
+    if (!check(cudaMemcpy(hostPosMass.data(), b.posMass, n * sizeof(float4), cudaMemcpyDeviceToHost), "download") ||
+        !check(cudaMemcpy(velocities.data(), b.vel, n * sizeof(float4), cudaMemcpyDeviceToHost), "download") ||
+        !check(cudaMemcpy(hostAccelerations.data(), b.accelerations, n * sizeof(float3), cudaMemcpyDeviceToHost),
+               "download"))
+        return false;
+    for (int i = 0; i < n; ++i) {
+        particles[i]->setPosition(fVector3(hostPosMass[i].x, hostPosMass[i].y, hostPosMass[i].z));
+        particles[i]->setVelocity(fVector3(velocities[i].x, velocities[i].y, velocities[i].z));
+        particles[i]->setAcceleration(fVector3(hostAccelerations[i].x, hostAccelerations[i].y, hostAccelerations[i].z));
+    }
+    return true;
+}
+
+void DeviceTree::kickDrift(float kick, float drift) {
+    const int n = b.resident;
+    if (n == 0) return;
+    kickDriftKernel<<<(n + Block - 1) / Block, Block>>>(b.posMass, b.vel, b.accelerations, n, kick, drift);
+}
+
+DeviceTree::Result DeviceTree::residentForces(float minimumScale, float theta, float gravityConstant,
+                                              float softeningSquared, bool momentumCorrection,
+                                              float &maxAcceleration, Timing *timing) {
+    const int n = b.resident;
+    if (n == 0) return Result::Failed;
+    const auto t0 = Clock::now();
+    // root box as computeTreeScale draws it: max |coordinate|, at least 1, scaled out by 10%
+    cudaMemsetAsync(b.maxBits, 0, sizeof(unsigned int));
+    maxAbsKernel<<<(n + Block - 1) / Block, Block>>>(b.posMass, b.maxBits, n);
+    unsigned int bits = 0;
+    if (!check(cudaMemcpy(&bits, b.maxBits, sizeof(bits), cudaMemcpyDeviceToHost), "root box")) return Result::Failed;
+    float maxAbs = 0.0f;
+    std::memcpy(&maxAbs, &bits, sizeof(float));
+    const float treeScale = std::max(minimumScale, std::max(1.0f, maxAbs) * 1.1f + 1.0f);
+    const auto t1 = Clock::now();
+
+    double buildMs = 0.0, walkMs = 0.0;
+    const Result result = forcesOnDevice(b.posMass, n, treeScale, theta, gravityConstant, softeningSquared, buildMs,
+                                         walkMs);
+    if (result != Result::Done) return result;
+    const auto t2 = Clock::now();
+
+    // the largest acceleration before the correction, as on the host
+    maxAcceleration = 0.0f;
+    if (!reduceMax(maxAcceleration, n)) return Result::Failed;
+    if (momentumCorrection && b.residentMass > 0.0) {
+        const int grid = (n + Block - 1) / Block;
+        momentKernel<<<grid, Block>>>(b.posMass, b.accelerations, b.momentX, b.momentY, b.momentZ, n);
+        double *moments[3] = {b.momentX, b.momentY, b.momentZ};
+        for (int c = 0; c < 3; ++c) {
+            size_t bytes = b.scratchCap;
+            cub::DeviceReduce::Sum(b.scratch, bytes, moments[c], b.sums + c, n);
+        }
+        double sums[3] = {0.0, 0.0, 0.0};
+        if (!check(cudaMemcpy(sums, b.sums, sizeof(sums), cudaMemcpyDeviceToHost), "momentum")) return Result::Failed;
+        shiftKernel<<<grid, Block>>>(b.accelerations, n, static_cast<float>(sums[0] / b.residentMass),
+                                     static_cast<float>(sums[1] / b.residentMass),
+                                     static_cast<float>(sums[2] / b.residentMass));
+    }
+    if (timing) {
+        timing->pack += ms(t0, t1);
+        timing->build += buildMs;
+        timing->walk += walkMs + ms(t2, Clock::now());
+        timing->nodes = b.nodeCount;
+        ++timing->calls;
+    }
+    return Result::Done;
+}
+
+bool DeviceTree::residentPotentialEnergy(float gravityConstant, float softeningSquared, double &energy) {
+    if (b.resident == 0) return false;
+    bool ok = false;
+    energy = potentialFrom(b.posMass, b.resident, gravityConstant, softeningSquared, ok);
+    return ok;
 }
 
 #endif
