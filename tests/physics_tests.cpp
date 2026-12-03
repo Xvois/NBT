@@ -48,7 +48,7 @@ namespace {
         ParticleList particles(count);
         std::mt19937 gen(seed);
         Init::generateGalaxies(particles, 3, 2, 0.0f, spacing, 1000.0f, 50.0f, 0.5f, 1.5f, 0.40f, 0.8f, 0.98f,
-                               50000, 50, 1.0f, gen);
+                               50000, 50, 1.0f, 0.0f, 400.0f, 3500.0f, gen);
         (void) dt;
         return particles;
     }

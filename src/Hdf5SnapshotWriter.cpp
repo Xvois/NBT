@@ -59,6 +59,9 @@ public:
         std::vector<int> masses;
         masses.resize(particleCount);
 
+        std::vector<unsigned char> dark;
+        dark.resize(particleCount);
+
         for (size_t i = 0; i < particleCount; ++i) {
             const fVector3 p = particles[i]->getPosition();
             const fVector3 v = particles[i]->getVelocity();
@@ -72,6 +75,7 @@ public:
             velocities[i * 3 + 2] = v.z;
 
             masses[i] = particles[i]->getMass();
+            dark[i] = particles[i]->isDark() ? 1 : 0;
         }
 
         const hsize_t vecDims[2] = {particleCount, 3};
@@ -86,6 +90,9 @@ public:
         H5::DataSpace massSpace(1, massDims);
         H5::DataSet massDataset = stepGroup.createDataSet("masses", H5::PredType::NATIVE_INT, massSpace);
         massDataset.write(masses.data(), H5::PredType::NATIVE_INT);
+
+        H5::DataSet darkDataset = stepGroup.createDataSet("dark", H5::PredType::NATIVE_UCHAR, massSpace);
+        darkDataset.write(dark.data(), H5::PredType::NATIVE_UCHAR);
     }
 
 private:

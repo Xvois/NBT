@@ -27,8 +27,24 @@ void generateGalaxies(
     int coreMass,
     int particleMass,
     float secondaryMassScale,
+    float haloMass,
+    float haloScaleRadius,
+    float haloRadius,
     std::mt19937 &gen
 );
+
+// Pseudo-isothermal dark matter halo, isotropic and in equilibrium with the circular speed.
+void generateHalo(
+    std::vector<std::shared_ptr<Particle>> &particles,
+    int count,
+    float totalMass,
+    float scaleRadius,
+    float radius,
+    std::mt19937 &gen
+);
+
+// Enclosed mass of that halo inside r.
+float haloMassWithin(float r, float totalMass, float scaleRadius, float radius);
 
 }
 

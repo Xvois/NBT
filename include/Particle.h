@@ -18,6 +18,7 @@ class Particle {
     fVector3 velocity;
     fVector3 acceleration;
     int mass;
+    bool dark = false; // dark matter only feels gravity, and is left out of the density maps
 
 public:
     Particle(fVector3 position, fVector3 velocity, fVector3 acceleration, int mass) : position(position), velocity(velocity), acceleration(acceleration), mass(mass) {};
@@ -46,6 +47,14 @@ public:
 
     void setAcceleration(fVector3 acceleration) {
         this->acceleration = acceleration;
+    }
+
+    [[nodiscard]] bool isDark() const {
+        return dark;
+    }
+
+    void setDark(bool value) {
+        dark = value;
     }
 
     void setMass(int mass) {

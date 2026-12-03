@@ -141,6 +141,10 @@ struct Config {
     bool adaptiveDt = true;
     float dtSafety = 0.02f;
     float secondaryMassScale = 1.0f;
+    float haloMass = 5.0e6f;
+    float haloScaleRadius = 400.0f;
+    float haloRadius = 3500.0f;
+    int haloParticles = 12000;
     int exportEvery = 50;
     std::string exportFile = "simulation.hd5";
     bool useSeed = false;
@@ -203,6 +207,10 @@ static void printUsage(const char *exeName) {
               << "  --secondary-mass-scale S Mass of the second galaxy relative to the first\n"
               << "  --inter-arm-fraction F   Fraction of disc particles between the arms\n"
               << "  --arm-spread S           Angular scatter of the arms\n"
+              << "  --halo-mass M            Dark matter mass inside the halo radius\n"
+              << "  --halo-scale-radius S    Pseudo-isothermal scale radius\n"
+              << "  --halo-radius S          Outer edge of the halo\n"
+              << "  --halo-particles N       Number of dark matter particles\n"
               << "  --headless               Run without opening a window\n"
               << "  --steps N                Stop after N iterations, required when headless\n"
               << "  --seed N                 Random seed (uint)\n"
@@ -255,6 +263,14 @@ static bool parseArgs(int argc, char **argv, Config &config, bool &particleCount
             if (!parseFloat(argv[++i], config.interArmFraction)) return false;
         } else if (arg == "--arm-spread" && i + 1 < argc) {
             if (!parseFloat(argv[++i], config.armSpread)) return false;
+        } else if (arg == "--halo-mass" && i + 1 < argc) {
+            if (!parseFloat(argv[++i], config.haloMass)) return false;
+        } else if (arg == "--halo-scale-radius" && i + 1 < argc) {
+            if (!parseFloat(argv[++i], config.haloScaleRadius)) return false;
+        } else if (arg == "--halo-radius" && i + 1 < argc) {
+            if (!parseFloat(argv[++i], config.haloRadius)) return false;
+        } else if (arg == "--halo-particles" && i + 1 < argc) {
+            if (!parseInt(argv[++i], config.haloParticles)) return false;
         } else if (arg == "--headless") {
             config.headless = true;
         } else if (arg == "--steps" && i + 1 < argc) {
@@ -429,7 +445,7 @@ int main(int argc, char **argv) {
     double sumForceTime = 0.0;
     int totalIterations = 0;
 
-    const int particleCount = config.particleCount;
+    const int discParticles = config.particleCount;
     const int armCount = config.armCount;
     const float diskRadius = config.diskRadius;
     const float diskThickness = config.diskThickness;
@@ -445,7 +461,7 @@ int main(int argc, char **argv) {
     const float theta = config.theta;
 
 
-    std::vector<std::shared_ptr<Particle> > particles(particleCount);
+    std::vector<std::shared_ptr<Particle> > particles(discParticles);
 
     // Randomly generate particle positions
     std::random_device rd;
@@ -475,8 +491,16 @@ int main(int argc, char **argv) {
         coreMass,
         particleMass,
         config.secondaryMassScale,
+        config.haloMass,
+        config.haloScaleRadius,
+        config.haloRadius,
         gen
     );
+
+    // Dark matter halo around the main galaxy, appended after the discs
+    Init::generateHalo(particles, config.haloParticles, config.haloMass, config.haloScaleRadius,
+                       config.haloRadius, gen);
+    const int particleCount = static_cast<int>(particles.size());
 
 
     std::unique_ptr<Hdf5SnapshotWriter> snapshotWriter;

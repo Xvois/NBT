@@ -93,6 +93,9 @@ void generateGalaxies(
     int coreMass,
     int particleMass,
     float secondaryMassScale,
+    float haloMass,
+    float haloScaleRadius,
+    float haloRadius,
     std::mt19937 &gen
 ) {
     const int totalParticles = static_cast<int>(particles.size());
@@ -217,7 +220,8 @@ void generateGalaxies(
 
             double fracEnclosed = sersic.cdfAt(static_cast<double>(r));
             float diskMassEnclosed = static_cast<float>(fracEnclosed * static_cast<double>(perGalaxyDiskMassTotal));
-            float effectiveMass = static_cast<float>(galaxyCoreMass) + diskMassEnclosed;
+            float effectiveMass = static_cast<float>(galaxyCoreMass) + diskMassEnclosed
+                                  + haloMassWithin(r, haloMass, haloScaleRadius, haloRadius);
 
             const float eps2 = Physics::SofteningSquared;
             float orbitSpeed = 0.0f;
@@ -245,7 +249,8 @@ void generateGalaxies(
         if (tangentMag > 1e-6f) tangent = tangent / tangentMag; else tangent = fVector3(1.0f, 0.0f, 0.0f);
         double fracEnclosed = sersic.cdfAt(static_cast<double>(r));
         float diskMassEnclosed = static_cast<float>(fracEnclosed * static_cast<double>(globalDiskMassTotal));
-        float effectiveMass = static_cast<float>(coreMass) + diskMassEnclosed;
+        float effectiveMass = static_cast<float>(coreMass) + diskMassEnclosed
+                              + haloMassWithin(r, haloMass, haloScaleRadius, haloRadius);
         const float eps2 = Physics::SofteningSquared;
         float orbitSpeed = 0.0f;
         if (r > 1e-6f) {
@@ -259,5 +264,61 @@ void generateGalaxies(
     }
 }
 
-} // namespace Init
 
+// Pseudo-isothermal halo: rho ~ 1 / (1 + (r/rc)^2), which gives a flat rotation curve
+// out where the disc has run out of mass.
+float haloMassWithin(const float r, const float totalMass, const float scaleRadius, const float radius) {
+    if (r <= 0.0f || scaleRadius <= 0.0f || radius <= 0.0f) return 0.0f;
+    const auto shape = [](const float x) { return x - std::atan(x); };
+    const float atEdge = shape(radius / scaleRadius);
+    if (atEdge <= 0.0f) return 0.0f;
+    const float clamped = std::min(r, radius) / scaleRadius;
+    return totalMass * shape(clamped) / atEdge;
+}
+
+void generateHalo(std::vector<std::shared_ptr<Particle>> &particles, const int count, const float totalMass,
+                  const float scaleRadius, const float radius, std::mt19937 &gen) {
+    if (count <= 0 || totalMass <= 0.0f || scaleRadius <= 0.0f || radius <= 0.0f) return;
+
+    // cumulative mass, so radii can be drawn from the profile rather than guessed at
+    constexpr int bins = 1024;
+    std::vector<double> radii(bins), cumulative(bins);
+    for (int i = 0; i < bins; ++i) {
+        radii[i] = radius * static_cast<double>(i) / static_cast<double>(bins - 1);
+        cumulative[i] = haloMassWithin(static_cast<float>(radii[i]), totalMass, scaleRadius, radius);
+    }
+    for (int i = 0; i < bins; ++i) cumulative[i] /= cumulative.back();
+
+    std::uniform_real_distribution<> unit(0.0, 1.0);
+    std::normal_distribution<> gaussian(0.0, 1.0);
+    const int massPerParticle = std::max(1, static_cast<int>(std::lround(totalMass / static_cast<float>(count))));
+
+    for (int i = 0; i < count; ++i) {
+        const double u = std::min(0.999999, std::max(0.0, unit(gen)));
+        int index = static_cast<int>(std::lower_bound(cumulative.begin(), cumulative.end(), u) - cumulative.begin());
+        index = std::min(std::max(index, 1), bins - 1);
+        const double span = cumulative[index] - cumulative[index - 1];
+        const double t = span > 0.0 ? (u - cumulative[index - 1]) / span : 0.0;
+        const auto r = static_cast<float>(radii[index - 1] + t * (radii[index] - radii[index - 1]));
+
+        // isotropic direction
+        const double cosTheta = 2.0 * unit(gen) - 1.0;
+        const double sinTheta = std::sqrt(std::max(0.0, 1.0 - cosTheta * cosTheta));
+        const double phi = 2.0 * M_PI * unit(gen);
+        const fVector3 direction(static_cast<float>(sinTheta * std::cos(phi)), static_cast<float>(cosTheta),
+                                 static_cast<float>(sinTheta * std::sin(phi)));
+
+        // isotropic Maxwellian at the local circular speed: v_c^2 = 2 sigma^2
+        const float enclosed = haloMassWithin(r, totalMass, scaleRadius, radius);
+        const float circular = std::sqrt(Physics::GravityConstant * enclosed / std::max(r, 1.0f));
+        const auto sigma = static_cast<float>(circular / std::sqrt(2.0f));
+        const fVector3 velocity(static_cast<float>(gaussian(gen)) * sigma, static_cast<float>(gaussian(gen)) * sigma,
+                                static_cast<float>(gaussian(gen)) * sigma);
+
+        const auto particle = std::make_shared<Particle>(direction * r, velocity, massPerParticle);
+        particle->setDark(true);
+        particles.push_back(particle);
+    }
+}
+
+} // namespace Init
