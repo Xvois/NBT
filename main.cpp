@@ -186,6 +186,7 @@ static void printUsage(const char *exeName) {
               << "  --export                 Enable snapshot export\n"
               << "  --no-export              Disable snapshot export\n"
               << "  --export-file PATH       Output .hd5/.h5 file path\n"
+              << "  --export-every N         Steps between snapshots\n"
               << "  --orbit-softening S      Softening length\n"
               << "  --global-dt S            Global dt\n"
               << "  --theta T                Barnes-Hut opening angle\n"
@@ -213,6 +214,8 @@ static bool parseArgs(int argc, char **argv, Config &config, bool &particleCount
             particleCountProvided = true;
         } else if (arg == "--export-file" && i + 1 < argc) {
             config.exportFile = argv[++i];
+        } else if (arg == "--export-every" && i + 1 < argc) {
+            if (!parseInt(argv[++i], config.exportEvery)) return false;
         } else if (arg == "--orbit-softening" && i + 1 < argc) {
             if (!parseFloat(argv[++i], config.orbitSoftening)) return false;
         } else if (arg == "--galaxy-count" && i + 1 < argc) {
