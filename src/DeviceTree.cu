@@ -60,6 +60,7 @@ struct Buffers {
     float *accMag = nullptr; size_t accMagCap = 0;             // |a| per particle, original order
     float4 *vel = nullptr; size_t velCap = 0;                   // velocities, when the state lives here
     double *sums = nullptr; size_t sumsCap = 0;                 // three reduction results
+    double *tileTotals = nullptr; size_t tileTotalsCap = 0;     // per tile, for the double scans
     float *maxOut = nullptr; size_t maxOutCap = 0;              // one reduction result
     unsigned int *maxBits = nullptr; size_t maxBitsCap = 0;     // max |coordinate|, as float bits
     int nodeCount = 0;                                          // without the terminator
@@ -316,6 +317,48 @@ bool reserveAll(int n) {
            reserve(b.sums, b.sumsCap, 3) && reserve(b.maxOut, b.maxOutCap, 1) && reserve(b.maxBits, b.maxBitsCap, 1);
 }
 
+// Inclusive prefix sum of doubles that comes out the same on every run. cub's scan joins the tiles in
+// whatever order they finish, and with floating point that changes the last bits from run to run; the
+// centres of mass are differences of these sums, so a rerun of the same system drifted apart. Here each
+// tile is scanned on its own, one thread then adds up the tile totals in order, and the totals are
+// added back.
+constexpr int ScanThreads = 256, ScanItems = 4, ScanTile = ScanThreads * ScanItems;
+
+__global__ void tileScanKernel(double *data, double *tileTotals, int n) {
+    using BlockScan = cub::BlockScan<double, ScanThreads>;
+    __shared__ typename BlockScan::TempStorage temp;
+    double items[ScanItems];
+    const int base = blockIdx.x * ScanTile + threadIdx.x * ScanItems;
+    for (int k = 0; k < ScanItems; ++k) items[k] = base + k < n ? data[base + k] : 0.0;
+    double total = 0.0;
+    BlockScan(temp).InclusiveSum(items, items, total);
+    for (int k = 0; k < ScanItems; ++k) if (base + k < n) data[base + k] = items[k];
+    if (threadIdx.x == 0) tileTotals[blockIdx.x] = total;
+}
+
+__global__ void tileOffsetsKernel(double *tileTotals, int tiles) {
+    double running = 0.0;
+    for (int t = 0; t < tiles; ++t) {
+        const double total = tileTotals[t];
+        tileTotals[t] = running;
+        running += total;
+    }
+}
+
+__global__ void addOffsetsKernel(double *data, const double *tileOffsets, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) data[i] += tileOffsets[i / ScanTile];
+}
+
+bool deterministicScan(double *data, int n) {
+    const int tiles = (n + ScanTile - 1) / ScanTile;
+    if (!reserve(b.tileTotals, b.tileTotalsCap, tiles)) return false;
+    tileScanKernel<<<tiles, ScanThreads>>>(data, b.tileTotals, n);
+    tileOffsetsKernel<<<1, 1>>>(b.tileTotals, tiles);
+    addOffsetsKernel<<<(n + Block - 1) / Block, Block>>>(data, b.tileTotals, n);
+    return true;
+}
+
 using Clock = std::chrono::high_resolution_clock;
 double ms(Clock::time_point a, Clock::time_point z) { return std::chrono::duration<double, std::milli>(z - a).count(); }
 
@@ -350,8 +393,7 @@ DeviceTree::Result forcesOnDevice(const float4 *positions, int n, float treeScal
     bytes = scratchBytes;
     cub::DeviceScan::InclusiveSum(b.scratch, bytes, b.massSum, b.massSum, n);
     for (double *moment : {b.momentX, b.momentY, b.momentZ}) {
-        bytes = scratchBytes;
-        cub::DeviceScan::InclusiveSum(b.scratch, bytes, moment, moment, n);
+        if (!deterministicScan(moment, n)) return Result::Failed;
     }
 
     int last[2] = {0, 0};
