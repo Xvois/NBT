@@ -92,7 +92,9 @@ public:
     bool insert(const std::shared_ptr<Particle> &p) {
         if (!contains(p->getPosition())) return false; // Early exit if not contained
 
-        if (particle == nullptr) {
+        // Only an undivided node holds a particle. A divided one passes it down: a particle parked
+        // in a divided node is in its mass but never in the walk, which skips it once the node opens.
+        if (!divided && particle == nullptr) {
             particle = p;
             return true;
         }

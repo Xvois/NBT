@@ -11,11 +11,27 @@ cmake -S . -B build && cmake --build build --target nbt_tests
 ./build/nbt_tests tree --gpu   # one test
 ```
 
-`--gpu` builds the octree on the host, flattens it and calls the same kernel the simulation uses,
-so the numbers below are the ones the GPU path produces. Run them one at a time: each test uses the
-whole card and the whole CPU while it runs.
+`--gpu` builds the octree on the host, flattens it and walks it with the CUDA kernel. The simulation
+itself now builds the tree on the GPU too (`src/DeviceTree.cu`). On snapshots of 35,000 to 40,000
+particles that tree gives the same accelerations as the host tree to a mean of 1e-4, and both are
+2e-4 to 6e-4 from direct summation at θ = 0.2.
 
-Numbers from a 12-thread machine with an RTX 2080 Ti, softening length 100.
+Numbers from a 12-thread machine with an RTX 2080 Ti, softening length 100, run with `--gpu`.
+
+## The self force
+
+Until December 2026 most of the tables below were far worse, for one reason. When the tree was
+flattened for the GPU, a leaf's centre of mass was worked out as position times mass, divided by
+mass. In single precision that moves the position by up to one unit in the last place, so the walk
+found each particle a hair away from its own leaf and added a softened pull towards that point. The
+pull has nothing to balance it, so it leaked momentum, put a ten per cent error into the tree force
+and drove an energy drift that did not change with the timestep. A leaf now copies its particle's
+position exactly, the distance comes out as zero and the walk skips it. The CPU walk never had the
+problem, because it compares particle pointers, not distances.
+
+A second fix went in with it. A node that has already split no longer keeps a particle of its own:
+inserting into a split node could park the particle there, counted in the node's mass but never
+visited once the walk opened the node.
 
 ## Two body orbit
 
@@ -24,12 +40,11 @@ period is the circular period for the softened force, 49.97 time units.
 
 | dt | orbits | max dE/E | measured period | error |
 |---|---|---|---|---|
-| 0.02 | 5 | 8.5e-6 | 49.83 | −0.27 % |
+| 0.02 | 5 | 1.5e-5 | 49.83 | −0.27 % |
 | 0.01 | 5 | 1.8e-5 | 49.84 | −0.26 % |
-| 0.005 | 5 | 2.1e-5 | 49.84 | −0.26 % |
+| 0.005 | 5 | 2.0e-5 | 49.84 | −0.26 % |
 
-The integrator is fine when the force is smooth: five orbits for a relative energy error of 10⁻⁵,
-and the period does not move with the timestep.
+Five orbits for a relative energy error of 10⁻⁵, and the period does not move with the timestep.
 
 ## Momentum against opening angle
 
@@ -37,14 +52,14 @@ and the period does not move with the timestep.
 
 | theta | net acceleration | max abs(dP/P) | max dE/E |
 |---|---|---|---|
-| 0.0 | 2.1e-2 | 7.7e-3 | 1.7e-3 |
-| 0.2 | 2.3e-2 | 5.1e-3 | 1.4e-3 |
-| 0.5 | 2.1e-2 | 1.8e-3 | 6.6e-4 |
+| 0.0 | 4.3e-7 | 2.0e-6 | 7.1e-8 |
+| 0.2 | 2.1e-4 | 1.8e-5 | 2.8e-6 |
+| 0.5 | 3.2e-3 | 1.9e-4 | 6.5e-5 |
 
 The net acceleration is the mass weighted mean of **a**, which is exactly zero for a pairwise force.
-It is not zero here, and it barely moves with the opening angle, so the leak is in the bookkeeping
-rather than in the approximation: the tree walk is not exactly pairwise even when nothing is
-accepted as a pseudo particle.
+At θ = 0 the walk is a direct sum, and it is zero to single precision. It grows with the opening
+angle because a star pulls on a pseudo particle with a force the pseudo particle does not return
+exactly. That is the Barnes–Hut approximation itself, and it is the only leak left.
 
 ## Momentum correction
 
@@ -52,33 +67,26 @@ Same system, with `Dynamics::removeNetAcceleration` called after every force eva
 
 | theta | max abs(dP/P) | max dE/E |
 |---|---|---|
-| 0.2 | 2.2e-6 | 1.2e-3 |
-| 0.5 | 2.4e-6 | 6.1e-4 |
+| 0.2 | 1.2e-6 | 2.2e-6 |
+| 0.5 | 2.5e-6 | 6.5e-5 |
 
-Three orders of magnitude better, and the energy drift is unchanged, so the correction is not
-distorting the dynamics. The correction subtracts the net acceleration from every particle, which is
-the same as integrating in the centre of mass frame; it removes the drift, not the cause.
+The correction subtracts the net acceleration from every particle, which is the same as integrating
+in the centre of mass frame. The energy error is the same with and without it, so it does not
+distort the dynamics.
 
 ## Energy against timestep
 
-500 particles, to t = 10, forces on the GPU, momentum correction on.
+500 particles, to t = 10, θ = 0.2, momentum correction on.
 
-| dt | steps | max dE/E, theta 0.0 | theta 0.2 | theta 0.5 |
-|---|---|---|---|---|
-| 0.04 | 250 | 1.03e-2 | 1.00e-2 | 5.3e-3 |
-| 0.02 | 500 | 1.03e-2 | 1.00e-2 | 5.3e-3 |
-| 0.01 | 1000 | 1.02e-2 | 1.00e-2 | 5.3e-3 |
-| 0.005 | 2000 | 1.02e-2 | 1.00e-2 | 5.3e-3 |
+| dt | steps | max dE/E |
+|---|---|---|
+| 0.04 | 250 | 1.5e-5 |
+| 0.02 | 500 | 1.4e-5 |
+| 0.01 | 1000 | 1.5e-5 |
+| 0.005 | 2000 | 1.3e-5 |
 
-The energy error is flat in dt and flat in the opening angle, including theta = 0 where the walk is
-a direct sum. Neither the timestep nor the approximation in the tree is doing it, and the two body
-test in the next section conserves energy to 1e-5, so the integrator is fine in a smooth field.
-What is left is the force itself not being exactly the gradient of the potential the diagnostic
-uses: with direct summation the net force on a 400 particle box is 1.4e-9, through the walk at
-theta = 0 it is 6.3e-4, and in the two galaxy configuration 2.1e-2. That residual is what the energy
-diagnostic sees as drift as the configuration relaxes, and it does not shrink with the timestep
-because it is not a time integration error. Finding exactly where the walk loses that symmetry is
-the open item.
+Flat in dt at 1.4e-5, about a thousand times lower than the 1e-2 this test gave with the self force.
+What remains comes from the tree, not from the step.
 
 ## Adaptive timestep
 
@@ -86,13 +94,11 @@ Same system, to t = 20.
 
 | mode | steps | max dE/E |
 |---|---|---|
-| fixed, dt = 0.02 | 1000 | 3.1e-3 |
-| adaptive, dt = 0.02 | 1000 | 3.1e-3 |
+| fixed, dt = 0.02 | 1000 | 9.6e-5 |
+| adaptive, dt = 0.02 | 1000 | 9.6e-5 |
 
 No difference, because at this softening length the criterion `dt = 0.02 sqrt(eps²/a_max)` never
-comes close to binding: accelerations would have to be a few hundred times larger. Adaptive stepping
-is a tool for a much softer potential or a much larger particle count, and it is not what is costing
-energy here.
+comes close to binding: accelerations would have to be a few hundred times larger.
 
 ## Tree force against direct summation
 
@@ -100,22 +106,20 @@ energy here.
 
 | theta | mean | 99th percentile | max |
 |---|---|---|---|
-| 0.2 | 9.4e-2 | 1.7e-1 | 3.0e-1 |
-| 0.5 | 1.3e-1 | 2.1e-1 | 3.9e-1 |
-| 0.8 | 1.2e-1 | 2.2e-1 | 7.6e-1 |
+| 0.2 | 3.4e-4 | 1.3e-3 | 2.5e-3 |
+| 0.5 | 3.2e-3 | 1.6e-2 | 5.2e-2 |
+| 0.8 | 1.0e-2 | 4.4e-2 | 1.6e-1 |
 
-A mean error of ten per cent at θ = 0.2 is high for a Barnes-Hut tree, and it barely grows with the
-opening angle, which says the error is concentrated in a subset of particles rather than spread
-evenly. The most likely cause is the same non-pairwise bookkeeping that leaks momentum: a particle
-whose force is assembled from a slightly different set of pseudo particles than its neighbours'.
-Worth chasing, because both the energy drift and this table probably have one cause.
+The error now grows with the opening angle, as a Barnes–Hut force should.
 
-## What this says about the simulation
+## Large run
 
-- Momentum loss is fixed in practice by the correction, and the cause is now reproducible in a
-  four second test rather than guessed at.
-- Energy loss is not the timestep. The next thing to try is a smoother opening criterion, for
-  example accepting a node when the distance exceeds `size/theta` with a buffer zone, so the force
-  does not jump when a particle crosses a boundary.
-- The two body test is the one that passes cleanly, which is what a code should do when the force is
-  analytic: it isolates the integrator from the tree.
+The tree and the integrator together on the two galaxy system, momentum correction on.
+
+| steps | dE/E | abs(dP/P) |
+|---|---|---|
+| 10 | 2.4e-6 | 6.4e-6 |
+| 50 | 5.6e-6 | 2.4e-5 |
+
+Most of the time per step in this test goes on the energy diagnostic, an O(N²) sum on the CPU. The
+simulation runs that sum on the GPU.

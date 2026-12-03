@@ -96,7 +96,9 @@ void generateGalaxies(
     float haloMass,
     float haloScaleRadius,
     float haloRadius,
-    std::mt19937 &gen
+    std::mt19937 &gen,
+    bool haloPerGalaxy,
+    std::vector<GalaxyCentre> *centres
 ) {
     const int totalParticles = static_cast<int>(particles.size());
     if (totalParticles < 2) return;
@@ -133,6 +135,13 @@ void generateGalaxies(
         int countForThisGalaxy = perGalaxyBase + (g < remainder ? 1 : 0);
         const int galaxyCoreMass = (g == 0) ? coreMass : secondaryCoreMass;
         const int galaxyParticleMass = (g == 0) ? particleMass : secondaryParticleMass;
+        // The main galaxy sits in the halo. A companion gets its own, scaled with its mass at the same
+        // density, when every galaxy has one, and none otherwise: the main halo is not centred on it.
+        const float haloShare = (g == 0) ? 1.0f : (haloPerGalaxy ? secondaryScale : 0.0f);
+        const float sizeShare = haloShare > 0.0f ? std::cbrt(haloShare) : 1.0f;
+        const float galaxyHaloMass = haloMass * haloShare;
+        const float galaxyHaloScaleRadius = haloScaleRadius * sizeShare;
+        const float galaxyHaloRadius = haloRadius * sizeShare;
         // place each galaxy center at radius galaxyRadius + g*spacing and random orientation
         float centerR = galaxyRadius + g * galaxyRadiusSpacing;
         float centerTheta = static_cast<float>(dis(gen)) * twoPi;
@@ -191,6 +200,9 @@ void generateGalaxies(
         fVector3 smbhVel = smbhTangent * smbhSpeed;
         particles[idx] = std::make_shared<Particle>(smbhPos, smbhVel, galaxyCoreMass);
         ++idx;
+        if (centres != nullptr) {
+            centres->push_back({smbhPos, smbhVel, galaxyHaloMass, galaxyHaloScaleRadius, galaxyHaloRadius});
+        }
 
         float perGalaxyDiskMassTotal = static_cast<float>(countForThisGalaxy * galaxyParticleMass);
         for (int j = 0; j < countForThisGalaxy && idx < totalParticles; ++j, ++idx) {
@@ -221,7 +233,7 @@ void generateGalaxies(
             double fracEnclosed = sersic.cdfAt(static_cast<double>(r));
             float diskMassEnclosed = static_cast<float>(fracEnclosed * static_cast<double>(perGalaxyDiskMassTotal));
             float effectiveMass = static_cast<float>(galaxyCoreMass) + diskMassEnclosed
-                                  + haloMassWithin(r, haloMass, haloScaleRadius, haloRadius);
+                                  + haloMassWithin(r, galaxyHaloMass, galaxyHaloScaleRadius, galaxyHaloRadius);
 
             const float eps2 = Physics::SofteningSquared;
             float orbitSpeed = 0.0f;
@@ -277,7 +289,8 @@ float haloMassWithin(const float r, const float totalMass, const float scaleRadi
 }
 
 void generateHalo(std::vector<std::shared_ptr<Particle>> &particles, const int count, const float totalMass,
-                  const float scaleRadius, const float radius, std::mt19937 &gen) {
+                  const float scaleRadius, const float radius, std::mt19937 &gen, const fVector3 &centre,
+                  const fVector3 &bulkVelocity) {
     if (count <= 0 || totalMass <= 0.0f || scaleRadius <= 0.0f || radius <= 0.0f) return;
 
     // cumulative mass, so radii can be drawn from the profile rather than guessed at
@@ -315,7 +328,8 @@ void generateHalo(std::vector<std::shared_ptr<Particle>> &particles, const int c
         const fVector3 velocity(static_cast<float>(gaussian(gen)) * sigma, static_cast<float>(gaussian(gen)) * sigma,
                                 static_cast<float>(gaussian(gen)) * sigma);
 
-        const auto particle = std::make_shared<Particle>(direction * r, velocity, massPerParticle);
+        const auto particle = std::make_shared<Particle>(centre + direction * r, bulkVelocity + velocity,
+                                                         massPerParticle);
         particle->setDark(true);
         particles.push_back(particle);
     }

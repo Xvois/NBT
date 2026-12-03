@@ -25,10 +25,12 @@ double computeTotalPotentialEnergy(
     float softeningSquared
 );
 
+// A potential energy computed elsewhere (the GPU pair sum) can be passed in to skip the CPU one
 SystemDiagnostics computeSystemDiagnostics(
     const std::vector<std::shared_ptr<Particle>> &particles,
     float gravitationalConstant,
-    float softeningSquared
+    float softeningSquared,
+    const double *potentialEnergy = nullptr
 );
 }
 

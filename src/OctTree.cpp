@@ -138,6 +138,16 @@ int OctTree::flattenInto(std::vector<DeviceNode> &nodes) const {
         weightedZ /= static_cast<float>(totalMass);
     }
 
+    // A leaf stands for its particle exactly. Multiplying by the mass and dividing again rounds the
+    // position by up to an ulp, and the GPU walk then sees the particle a hair away from itself
+    // and adds a softened self force; the exact copy makes the distance zero and the walk skip it.
+    if (particle && !divided) {
+        const fVector3 particlePosition = particle->getPosition();
+        weightedX = particlePosition.x;
+        weightedY = particlePosition.y;
+        weightedZ = particlePosition.z;
+    }
+
     nodes[index].pseudoX = weightedX;
     nodes[index].pseudoY = weightedY;
     nodes[index].pseudoZ = weightedZ;

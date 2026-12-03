@@ -5,8 +5,18 @@
 #include <memory>
 #include <random>
 #include "Particle.h"
+#include "fVector3.h"
 
 namespace Init {
+// Where each galaxy was put, and the halo it was given.
+struct GalaxyCentre {
+    fVector3 position;
+    fVector3 velocity;
+    float haloMass;
+    float haloScaleRadius;
+    float haloRadius;
+};
+
 // Populate `particles` (already sized) with a central core at index 0 and
 // distribute the remaining particles across `galaxyCount` spiral galaxies.
 // The function writes into particles[1..]. It uses Physics::SofteningSquared
@@ -30,7 +40,9 @@ void generateGalaxies(
     float haloMass,
     float haloScaleRadius,
     float haloRadius,
-    std::mt19937 &gen
+    std::mt19937 &gen,
+    bool haloPerGalaxy = false,
+    std::vector<GalaxyCentre> *centres = nullptr
 );
 
 // Pseudo-isothermal dark matter halo, isotropic and in equilibrium with the circular speed.
@@ -40,7 +52,9 @@ void generateHalo(
     float totalMass,
     float scaleRadius,
     float radius,
-    std::mt19937 &gen
+    std::mt19937 &gen,
+    const fVector3 &centre = fVector3(0.0f, 0.0f, 0.0f),
+    const fVector3 &bulkVelocity = fVector3(0.0f, 0.0f, 0.0f)
 );
 
 // Enclosed mass of that halo inside r.

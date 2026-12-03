@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <iostream>
 #include <random>
 #include <vector>
@@ -16,6 +17,7 @@
 #include "Hdf5SnapshotWriter.h"
 #include "GalaxyInitializer.h"
 #include "ForceKernel.h"
+#include "DeviceTree.h"
 #include "Dynamics.h"
 
 /*
@@ -145,6 +147,8 @@ struct Config {
     float haloScaleRadius = 400.0f;
     float haloRadius = 3500.0f;
     int haloParticles = 12000;
+    bool haloPerGalaxy = false;
+    bool cpuTree = false;
     int exportEvery = 50;
     std::string exportFile = "simulation.hd5";
     bool useSeed = false;
@@ -211,6 +215,8 @@ static void printUsage(const char *exeName) {
               << "  --halo-scale-radius S    Pseudo-isothermal scale radius\n"
               << "  --halo-radius S          Outer edge of the halo\n"
               << "  --halo-particles N       Number of dark matter particles\n"
+              << "  --halo-per-galaxy        Give every galaxy its own halo, scaled with its mass\n"
+              << "  --cpu-tree               Build the tree on the CPU even when the GPU could\n"
               << "  --headless               Run without opening a window\n"
               << "  --steps N                Stop after N iterations, required when headless\n"
               << "  --seed N                 Random seed (uint)\n"
@@ -271,6 +277,10 @@ static bool parseArgs(int argc, char **argv, Config &config, bool &particleCount
             if (!parseFloat(argv[++i], config.haloRadius)) return false;
         } else if (arg == "--halo-particles" && i + 1 < argc) {
             if (!parseInt(argv[++i], config.haloParticles)) return false;
+        } else if (arg == "--cpu-tree") {
+            config.cpuTree = true;
+        } else if (arg == "--halo-per-galaxy") {
+            config.haloPerGalaxy = true;
         } else if (arg == "--headless") {
             config.headless = true;
         } else if (arg == "--steps" && i + 1 < argc) {
@@ -303,61 +313,75 @@ static float computeTreeScale(const std::vector<std::shared_ptr<Particle>> &part
     return std::max(minimumScale, maxAbsCoordinate * 1.1f + 1.0f);
 }
 
+// Forces for one step. On the GPU the tree is built on the device and never exists on the host;
+// the pointer tree is built only for the CPU path, or when the viewer draws it.
 static std::unique_ptr<OctTree> computeForces(
     std::vector<std::shared_ptr<Particle>> &particles,
     float theta,
     float minimumScale,
     bool useGpu,
     bool momentumCorrection,
+    bool needHostTree,
     float &maxAcceleration,
     double *treeSeconds,
     double *forceSeconds
 ) {
+    using Clock = std::chrono::high_resolution_clock;
+    const auto seconds = [](Clock::time_point a, Clock::time_point b) {
+        return std::chrono::duration<double>(b - a).count();
+    };
     for (auto &particle : particles) {
         particle->zeroAcceleration();
     }
-
-    const auto treeStart = std::chrono::high_resolution_clock::now();
-    const float treeScale = computeTreeScale(particles, minimumScale);
-    auto tree = std::make_unique<OctTree>(
-        fVector3(-treeScale, -treeScale, -treeScale),
-        fVector3(2.0f * treeScale, 2.0f * treeScale, 2.0f * treeScale)
-    );
-    for (const auto &particle : particles) {
-        tree->insert(particle);
-    }
-    const auto treeEnd = std::chrono::high_resolution_clock::now();
-    if (treeSeconds != nullptr) {
-        *treeSeconds = std::chrono::duration<double>(treeEnd - treeStart).count();
-    }
-
-    const auto forceStart = std::chrono::high_resolution_clock::now();
     maxAcceleration = 0.0f;
-
+    const float treeScale = computeTreeScale(particles, minimumScale);
+    std::unique_ptr<OctTree> tree;
     bool computedOnGpu = false;
+
 #ifdef NBT_HAVE_CUDA
-    if (useGpu && Cuda::isAvailable()) {
-        std::vector<DeviceNode> nodes;
-        tree->flatten(nodes);
-        Cuda::resolveForces(
-            nodes,
-            particles,
-            theta,
-            Physics::GravityConstant,
-            Physics::SofteningSquared,
-            maxAcceleration
-        );
-        computedOnGpu = true;
+    if (useGpu && Cuda::isAvailable() && !needHostTree) {
+        DeviceTree::Timing timing;
+        const auto result = DeviceTree::resolveForces(particles, treeScale, theta, Physics::GravityConstant,
+                                                      Physics::SofteningSquared, maxAcceleration, &timing);
+        computedOnGpu = result == DeviceTree::Result::Done;
+        if (computedOnGpu) {
+            if (treeSeconds != nullptr) *treeSeconds = (timing.pack + timing.build) / 1000.0;
+            if (forceSeconds != nullptr) *forceSeconds = (timing.walk + timing.unpack) / 1000.0;
+        }
     }
 #endif
 
     if (!computedOnGpu) {
-        for (size_t i = 0; i < particles.size(); ++i) {
-            if (!particles[i]) continue;
-            applyGravitationalForce(particles[i], *tree, theta);
-            const float acc = fVector3::magnitude(particles[i]->getAcceleration());
-            maxAcceleration = std::max(maxAcceleration, acc);
+        const auto treeStart = Clock::now();
+        tree = std::make_unique<OctTree>(
+            fVector3(-treeScale, -treeScale, -treeScale),
+            fVector3(2.0f * treeScale, 2.0f * treeScale, 2.0f * treeScale)
+        );
+        for (const auto &particle : particles) {
+            tree->insert(particle);
         }
+        const auto forceStart = Clock::now();
+        if (treeSeconds != nullptr) *treeSeconds = seconds(treeStart, forceStart);
+
+        bool walkedOnGpu = false;
+#ifdef NBT_HAVE_CUDA
+        if (useGpu && Cuda::isAvailable()) {
+            std::vector<DeviceNode> nodes;
+            tree->flatten(nodes);
+            Cuda::resolveForces(nodes, particles, theta, Physics::GravityConstant, Physics::SofteningSquared,
+                                maxAcceleration);
+            walkedOnGpu = true;
+        }
+#endif
+        if (!walkedOnGpu) {
+            for (size_t i = 0; i < particles.size(); ++i) {
+                if (!particles[i]) continue;
+                applyGravitationalForce(particles[i], *tree, theta);
+                const float acc = fVector3::magnitude(particles[i]->getAcceleration());
+                maxAcceleration = std::max(maxAcceleration, acc);
+            }
+        }
+        if (forceSeconds != nullptr) *forceSeconds = seconds(forceStart, Clock::now());
     }
 
     // The tree does not conserve momentum, so the system is nudged back into its own frame
@@ -365,12 +389,21 @@ static std::unique_ptr<OctTree> computeForces(
         Dynamics::removeNetAcceleration(particles);
     }
 
-    const auto forceEnd = std::chrono::high_resolution_clock::now();
-    if (forceSeconds != nullptr) {
-        *forceSeconds = std::chrono::duration<double>(forceEnd - forceStart).count();
-    }
-
     return tree;
+}
+
+// Energy, momentum and centre of mass for a snapshot. The pair sum for the potential is O(N^2),
+// so it runs on the GPU when there is one.
+static Diagnostics::SystemDiagnostics snapshotDiagnostics(const std::vector<std::shared_ptr<Particle>> &particles,
+                                                          bool useGpu, float softeningSquared) {
+#ifdef NBT_HAVE_CUDA
+    double potential = 0.0;
+    if (useGpu && Cuda::isAvailable() &&
+        DeviceTree::potentialEnergy(particles, Physics::GravityConstant, softeningSquared, potential)) {
+        return Diagnostics::computeSystemDiagnostics(particles, Physics::GravityConstant, softeningSquared, &potential);
+    }
+#endif
+    return Diagnostics::computeSystemDiagnostics(particles, Physics::GravityConstant, softeningSquared);
 }
 
 int main(int argc, char **argv) {
@@ -442,6 +475,7 @@ int main(int argc, char **argv) {
 
     double sumChrono = 0.0;
     double sumTreeTime = 0.0;
+    double sumExportTime = 0.0;
     double sumForceTime = 0.0;
     int totalIterations = 0;
 
@@ -475,6 +509,7 @@ int main(int argc, char **argv) {
     Physics::SofteningSquared = orbitSoftening * orbitSoftening;
 
     // Generate galaxies (fills particles including particles[0] core)
+    std::vector<Init::GalaxyCentre> centres;
     Init::generateGalaxies(
         particles,
         armCount,
@@ -494,12 +529,23 @@ int main(int argc, char **argv) {
         config.haloMass,
         config.haloScaleRadius,
         config.haloRadius,
-        gen
+        gen,
+        config.haloPerGalaxy,
+        &centres
     );
 
-    // Dark matter halo around the main galaxy, appended after the discs
-    Init::generateHalo(particles, config.haloParticles, config.haloMass, config.haloScaleRadius,
-                       config.haloRadius, gen);
+    // Dark matter appended after the discs: one halo round the main galaxy, or one per galaxy that
+    // moves with it, with the particle count scaled so every halo particle has the same mass
+    if (config.haloPerGalaxy) {
+        for (const auto &c : centres) {
+            const int count = static_cast<int>(std::lround(config.haloParticles * c.haloMass / config.haloMass));
+            Init::generateHalo(particles, count, c.haloMass, c.haloScaleRadius, c.haloRadius, gen, c.position,
+                               c.velocity);
+        }
+    } else {
+        Init::generateHalo(particles, config.haloParticles, config.haloMass, config.haloScaleRadius,
+                           config.haloRadius, gen);
+    }
     const int particleCount = static_cast<int>(particles.size());
 
 
@@ -514,11 +560,8 @@ int main(int argc, char **argv) {
         std::cout << snapshotWriter->statusMessage() << std::endl;
 
         if (snapshotWriter->isEnabled()) {
-            const Diagnostics::SystemDiagnostics initialDiagnostics = Diagnostics::computeSystemDiagnostics(
-                particles,
-                Physics::GravityConstant,
-                diagnosticsSofteningSquared
-            );
+            const Diagnostics::SystemDiagnostics initialDiagnostics =
+                snapshotDiagnostics(particles, config.useGpu, diagnosticsSofteningSquared);
             ExportSnapshot initialSnapshot;
             initialSnapshot.step = 0;
             initialSnapshot.simulationTime = 0.0;
@@ -528,8 +571,9 @@ int main(int argc, char **argv) {
 
     double simulationTime = 0.0;
     float maxAccThisFrame = 0.0f;
-    computeForces(particles, theta, config.scale, config.useGpu, config.momentumCorrection, maxAccThisFrame, nullptr,
-                  nullptr);
+    const bool needHostTree = config.cpuTree || (window != nullptr && config.showTree);
+    computeForces(particles, theta, config.scale, config.useGpu, config.momentumCorrection, needHostTree,
+                  maxAccThisFrame, nullptr, nullptr);
 
     const int stepLimit = config.headless ? config.steps : 0;
     while (true) {
@@ -564,6 +608,7 @@ int main(int argc, char **argv) {
             config.scale,
             config.useGpu,
             config.momentumCorrection,
+            needHostTree,
             maxAccThisFrame,
             &treeElapsedSeconds,
             &forceElapsedSeconds
@@ -597,11 +642,9 @@ int main(int argc, char **argv) {
         sumChrono += elapsed.count();
 
         if (snapshotWriter && snapshotWriter->isEnabled() && (totalIterations % config.exportEvery == 0)) {
-            const Diagnostics::SystemDiagnostics diagnostics = Diagnostics::computeSystemDiagnostics(
-                particles,
-                Physics::GravityConstant,
-                diagnosticsSofteningSquared
-            );
+            const auto exportStart = std::chrono::high_resolution_clock::now();
+            const Diagnostics::SystemDiagnostics diagnostics =
+                snapshotDiagnostics(particles, config.useGpu, diagnosticsSofteningSquared);
 
             ExportSnapshot snapshot;
             snapshot.step = totalIterations;
@@ -613,12 +656,17 @@ int main(int argc, char **argv) {
             snapshot.maxAcceleration = maxAccThisFrame;
 
             snapshotWriter->writeSnapshot(snapshot, diagnostics, particles);
+            sumExportTime += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - exportStart).count();
         }
     }
 
     std::cout << "Average tree construction time: " << (sumTreeTime / static_cast<double>(totalIterations)) * 1000.0 << "ms" << std::endl;
     std::cout << "Average force application time: " << (sumForceTime / static_cast<double>(totalIterations)) * 1000.0 << "ms" << std::endl;
     std::cout << "Average time per iteration: " << (sumChrono / static_cast<double>(totalIterations)) * 1000.0 << "ms" << std::endl;
+    if (snapshotWriter && snapshotWriter->isEnabled()) {
+        std::cout << "Average export time: " << (sumExportTime / static_cast<double>(totalIterations)) * 1000.0
+                  << "ms" << std::endl;
+    }
 
     if (window != nullptr) {
         glfwDestroyWindow(window);

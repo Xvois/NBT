@@ -16,6 +16,7 @@ find_package(glfw3 3.3 REQUIRED)
 find_package(GLEW REQUIRED)
 find_package(OpenGL REQUIRED)
 find_package(HDF5 COMPONENTS C CXX)
+find_package(OpenMP)
 
 # CUDA force kernel, skipped on Apple targets and when nvcc is missing
 option(NBT_ENABLE_CUDA "Build the CUDA force kernel" ON)
@@ -28,7 +29,7 @@ if(NBT_ENABLE_CUDA AND NOT APPLE)
         enable_language(CUDA)
         set(CMAKE_CUDA_STANDARD 20)
         set(CMAKE_CUDA_ARCHITECTURES 75) # Turing, the 2080 Ti
-        set(NBT_CUDA_SOURCES src/ForceKernel.cu)
+        set(NBT_CUDA_SOURCES src/ForceKernel.cu src/DeviceTree.cu)
         message(STATUS "CUDA force kernel enabled")
     else()
         message(STATUS "No CUDA compiler found, forces will run on the CPU")
@@ -50,6 +51,7 @@ add_executable(NBT main.cpp
         src/Hdf5SnapshotWriter.cpp
         include/DeviceNode.h
         include/ForceKernel.h
+        include/DeviceTree.h
         include/Dynamics.h
         src/Dynamics.cpp
         ${NBT_CUDA_SOURCES}
@@ -83,6 +85,12 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O2")
 
 # Link GLFW, GLEW and the OpenGL libraries
 target_link_libraries(NBT glfw GLEW::GLEW OpenGL::GL OpenGL::GLU)
+
+# OpenMP for the energy sum in the diagnostics
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(NBT OpenMP::OpenMP_CXX)
+    target_link_libraries(src OpenMP::OpenMP_CXX)
+endif()
 
 if(HDF5_FOUND)
     target_compile_definitions(NBT PRIVATE NBT_HAVE_HDF5)
