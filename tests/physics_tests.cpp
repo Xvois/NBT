@@ -36,6 +36,7 @@ namespace {
     using ParticleList = std::vector<std::shared_ptr<Particle>>;
 
     bool useGpu = false;
+    float gTheta = 0.2f;
 
     struct Sample {
         double time = 0.0;
@@ -205,7 +206,7 @@ namespace {
         for (const float dt: {0.04f, 0.02f, 0.01f, 0.005f}) {
             const int steps = static_cast<int>(std::lround(10.0f / dt));
             ParticleList particles = buildGalaxies(500, 11u, 4000.0f);
-            const Drift drift = integrate(particles, 0.2f, dt, steps, std::max(1, steps / 20), false, true);
+            const Drift drift = integrate(particles, gTheta, dt, steps, std::max(1, steps / 20), false, true);
             printf("%-8.3f %-8d %-14.3e %-16.3e %-14.2f\n", dt, steps, drift.energyMax, drift.momentumMax,
                    drift.last.time);
         }
@@ -324,6 +325,7 @@ int main(int argc, char **argv) {
     std::string only;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--gpu") == 0) useGpu = true;
+        else if (std::strcmp(argv[i], "--theta") == 0 && i + 1 < argc) gTheta = std::stof(argv[++i]);
         else only = argv[i];
     }
 #ifdef NBT_HAVE_CUDA

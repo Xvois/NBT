@@ -150,12 +150,20 @@ int OctTree::flattenInto(std::vector<DeviceNode> &nodes) const {
 void OctTree::resolveForce(const std::shared_ptr<Particle>& p, float theta) const {
     const fVector3 position = p->getPosition();
     const float thetaSquare = theta * theta;
-    const float quotientSquare = this->quotientSquare(position);
     const bool containsTarget = contains(position);
+    const PseudoParticle pseudo = getPseudoParticle();
+
+    // Judge the opening on the distance to the mass this node stands for rather than to the
+    // centre of the box it sits in: a lopsided node has its centre of mass well away from its
+    // geometric centre, and the box test accepts cells that are much too close.
+    const fVector3 toPseudo = pseudo.position - position;
+    const float pseudoDistanceSquared = fVector3::magnitudeSquare(toPseudo);
+    const float quotientSquare = (pseudo.mass > 0 && pseudoDistanceSquared > 0.0f)
+                                     ? dimension.x * dimension.x / pseudoDistanceSquared
+                                     : std::numeric_limits<float>::max();
 
     if (!containsTarget && quotientSquare < thetaSquare) {
-        const PseudoParticle pseudo = getPseudoParticle();
-        const fVector3 direction = pseudo.position - position;
+        const fVector3 direction = toPseudo;
         const float d2 = fVector3::magnitudeSquare(direction);
         if (d2 > 0.0f && pseudo.mass > 0) {
             const float softened = d2 + Physics::SofteningSquared;

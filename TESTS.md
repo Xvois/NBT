@@ -63,17 +63,22 @@ the same as integrating in the centre of mass frame; it removes the drift, not t
 
 500 particles, to t = 10, forces on the GPU, momentum correction on.
 
-| dt | steps | max dE/E |
-|---|---|---|
-| 0.04 | 250 | 1.0e-2 |
-| 0.02 | 500 | 1.0e-2 |
-| 0.01 | 1000 | 1.0e-2 |
-| 0.005 | 2000 | 1.0e-2 |
+| dt | steps | max dE/E, theta 0.0 | theta 0.2 | theta 0.5 |
+|---|---|---|---|---|
+| 0.04 | 250 | 1.03e-2 | 1.00e-2 | 5.3e-3 |
+| 0.02 | 500 | 1.03e-2 | 1.00e-2 | 5.3e-3 |
+| 0.01 | 1000 | 1.02e-2 | 1.00e-2 | 5.3e-3 |
+| 0.005 | 2000 | 1.02e-2 | 1.00e-2 | 5.3e-3 |
 
-The energy error is flat in dt. That rules out the integrator as the source: what is left is the
-force, which changes discontinuously as particles cross the opening angle criterion and nodes flip
-between being accepted as a pseudo particle and being descended into. A smaller step cannot fix a
-noisy force.
+The energy error is flat in dt and flat in the opening angle, including theta = 0 where the walk is
+a direct sum. Neither the timestep nor the approximation in the tree is doing it, and the two body
+test in the next section conserves energy to 1e-5, so the integrator is fine in a smooth field.
+What is left is the force itself not being exactly the gradient of the potential the diagnostic
+uses: with direct summation the net force on a 400 particle box is 1.4e-9, through the walk at
+theta = 0 it is 6.3e-4, and in the two galaxy configuration 2.1e-2. That residual is what the energy
+diagnostic sees as drift as the configuration relaxes, and it does not shrink with the timestep
+because it is not a time integration error. Finding exactly where the walk loses that symmetry is
+the open item.
 
 ## Adaptive timestep
 

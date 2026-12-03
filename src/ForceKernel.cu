@@ -95,26 +95,20 @@ namespace {
                 continue;
             }
 
-            const float halfSize = node.size * 0.5f;
-
-            const float offsetX = node.minX + halfSize - position.x;
-            const float offsetY = node.minY + halfSize - position.y;
-            const float offsetZ = node.minZ + halfSize - position.z;
-            const float distanceSquared = offsetX * offsetX + offsetY * offsetY + offsetZ * offsetZ;
-
             const bool contains = position.x >= node.minX && position.x <= node.minX + node.size &&
                                   position.y >= node.minY && position.y <= node.minY + node.size &&
                                   position.z >= node.minZ && position.z <= node.minZ + node.size;
 
-            const float quotientSquare = (node.size * node.size) / distanceSquared;
+            // Open on the distance to the mass the node stands for, not to the box centre
+            const float pseudoOffsetX = node.pseudoX - position.x;
+            const float pseudoOffsetY = node.pseudoY - position.y;
+            const float pseudoOffsetZ = node.pseudoZ - position.z;
+            const float pseudoDistanceSquared = pseudoOffsetX * pseudoOffsetX +
+                                                pseudoOffsetY * pseudoOffsetY +
+                                                pseudoOffsetZ * pseudoOffsetZ;
+            const float quotientSquare = (node.size * node.size) / pseudoDistanceSquared;
 
             if (!contains && quotientSquare < thetaSquare) {
-                const float pseudoOffsetX = node.pseudoX - position.x;
-                const float pseudoOffsetY = node.pseudoY - position.y;
-                const float pseudoOffsetZ = node.pseudoZ - position.z;
-                const float pseudoDistanceSquared = pseudoOffsetX * pseudoOffsetX +
-                                                    pseudoOffsetY * pseudoOffsetY +
-                                                    pseudoOffsetZ * pseudoOffsetZ;
                 if (pseudoDistanceSquared > 0.0f) {
                     const float invDistance = 1.0f / sqrtf(pseudoDistanceSquared + softeningSquared);
                     const float invDistanceCubed = invDistance * invDistance * invDistance;
