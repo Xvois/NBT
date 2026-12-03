@@ -16,6 +16,7 @@
 #include "Hdf5SnapshotWriter.h"
 #include "GalaxyInitializer.h"
 #include "ForceKernel.h"
+#include "Dynamics.h"
 
 /*
  * 1000 - Base 224.027ms
@@ -136,6 +137,10 @@ struct Config {
     bool showTree = true;
     bool exportSnapshots = true;
     bool useGpu = true;
+    bool momentumCorrection = true;
+    bool adaptiveDt = true;
+    float dtSafety = 0.02f;
+    float secondaryMassScale = 1.0f;
     int exportEvery = 50;
     std::string exportFile = "simulation.hd5";
     bool useSeed = false;
@@ -192,6 +197,12 @@ static void printUsage(const char *exeName) {
               << "  --theta T                Barnes-Hut opening angle\n"
               << "  --gpu                    Compute forces on the GPU (CUDA)\n"
               << "  --no-gpu                 Compute forces on the CPU\n"
+              << "  --no-momentum-correction Leave the net acceleration in the system\n"
+              << "  --fixed-dt               Use one timestep instead of the adaptive one\n"
+              << "  --dt-safety S            Safety factor in the adaptive timestep\n"
+              << "  --secondary-mass-scale S Mass of the second galaxy relative to the first\n"
+              << "  --inter-arm-fraction F   Fraction of disc particles between the arms\n"
+              << "  --arm-spread S           Angular scatter of the arms\n"
               << "  --headless               Run without opening a window\n"
               << "  --steps N                Stop after N iterations, required when headless\n"
               << "  --seed N                 Random seed (uint)\n"
@@ -232,6 +243,18 @@ static bool parseArgs(int argc, char **argv, Config &config, bool &particleCount
             config.useGpu = true;
         } else if (arg == "--no-gpu") {
             config.useGpu = false;
+        } else if (arg == "--no-momentum-correction") {
+            config.momentumCorrection = false;
+        } else if (arg == "--fixed-dt") {
+            config.adaptiveDt = false;
+        } else if (arg == "--dt-safety" && i + 1 < argc) {
+            if (!parseFloat(argv[++i], config.dtSafety)) return false;
+        } else if (arg == "--secondary-mass-scale" && i + 1 < argc) {
+            if (!parseFloat(argv[++i], config.secondaryMassScale)) return false;
+        } else if (arg == "--inter-arm-fraction" && i + 1 < argc) {
+            if (!parseFloat(argv[++i], config.interArmFraction)) return false;
+        } else if (arg == "--arm-spread" && i + 1 < argc) {
+            if (!parseFloat(argv[++i], config.armSpread)) return false;
         } else if (arg == "--headless") {
             config.headless = true;
         } else if (arg == "--steps" && i + 1 < argc) {
@@ -269,6 +292,7 @@ static std::unique_ptr<OctTree> computeForces(
     float theta,
     float minimumScale,
     bool useGpu,
+    bool momentumCorrection,
     float &maxAcceleration,
     double *treeSeconds,
     double *forceSeconds
@@ -319,6 +343,12 @@ static std::unique_ptr<OctTree> computeForces(
             maxAcceleration = std::max(maxAcceleration, acc);
         }
     }
+
+    // The tree does not conserve momentum, so the system is nudged back into its own frame
+    if (momentumCorrection) {
+        Dynamics::removeNetAcceleration(particles);
+    }
+
     const auto forceEnd = std::chrono::high_resolution_clock::now();
     if (forceSeconds != nullptr) {
         *forceSeconds = std::chrono::duration<double>(forceEnd - forceStart).count();
@@ -411,7 +441,7 @@ int main(int argc, char **argv) {
     const int coreMass = config.coreMass;
     const int particleMass = config.particleMass;
     const float orbitSoftening = config.orbitSoftening;
-    const float globalDt = config.globalDt;
+    float dt = config.globalDt;
     const float theta = config.theta;
 
 
@@ -444,6 +474,7 @@ int main(int argc, char **argv) {
         speedScale,
         coreMass,
         particleMass,
+        config.secondaryMassScale,
         gen
     );
 
@@ -473,22 +504,32 @@ int main(int argc, char **argv) {
 
     double simulationTime = 0.0;
     float maxAccThisFrame = 0.0f;
-    computeForces(particles, theta, config.scale, config.useGpu, maxAccThisFrame, nullptr, nullptr);
+    computeForces(particles, theta, config.scale, config.useGpu, config.momentumCorrection, maxAccThisFrame, nullptr,
+                  nullptr);
 
     const int stepLimit = config.headless ? config.steps : 0;
     while (true) {
         if (window != nullptr && glfwWindowShouldClose(window)) break;
         if (stepLimit > 0 && totalIterations >= stepLimit) break;
         totalIterations++;
+
+        // Timestep from the largest acceleration the previous step saw
+        if (config.adaptiveDt) {
+            dt = Dynamics::adaptiveTimeStep(maxAccThisFrame, Physics::SofteningSquared, config.globalDt,
+                                            config.dtSafety);
+        } else {
+            dt = config.globalDt;
+        }
+
         auto start = std::chrono::high_resolution_clock::now();
         for (int i = 0; i < particleCount; ++i) {
             if (!particles[i]) continue;
-            particles[i]->kick(0.5f * globalDt);
+            particles[i]->kick(0.5f * dt);
         }
 
         for (int i = 0; i < particleCount; ++i) {
             if (!particles[i]) continue;
-            particles[i]->drift(globalDt);
+            particles[i]->drift(dt);
         }
 
         double treeElapsedSeconds = 0.0;
@@ -498,6 +539,7 @@ int main(int argc, char **argv) {
             theta,
             config.scale,
             config.useGpu,
+            config.momentumCorrection,
             maxAccThisFrame,
             &treeElapsedSeconds,
             &forceElapsedSeconds
@@ -507,7 +549,7 @@ int main(int argc, char **argv) {
 
         for (int i = 0; i < particleCount; ++i) {
             if (!particles[i]) continue;
-            particles[i]->kick(0.5f * globalDt);
+            particles[i]->kick(0.5f * dt);
         }
 
         if (window != nullptr) {
@@ -522,9 +564,9 @@ int main(int argc, char **argv) {
             glfwPollEvents();
         }
 
-        const float totalDtThisFrame = globalDt;
+        const float totalDtThisFrame = dt;
 
-        simulationTime += static_cast<double>(globalDt);
+        simulationTime += static_cast<double>(dt);
 
         auto end = std::chrono::high_resolution_clock::now();
         std::chrono::duration<double> elapsed = end - start;

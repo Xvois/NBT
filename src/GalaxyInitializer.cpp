@@ -92,6 +92,7 @@ void generateGalaxies(
     float speedScale,
     int coreMass,
     int particleMass,
+    float secondaryMassScale,
     std::mt19937 &gen
 ) {
     const int totalParticles = static_cast<int>(particles.size());
@@ -120,9 +121,15 @@ void generateGalaxies(
     if (galaxyCount <= 0) galaxyCount = 1;
     const int perGalaxyBase = (galaxyCount > 0) ? (totalDiskParticles / galaxyCount) : 0;
     const int remainder = (galaxyCount > 0) ? (totalDiskParticles % galaxyCount) : 0;
+    // Galaxies after the first can be made lighter, which is how a dwarf companion is built
+    const float secondaryScale = (galaxyCount > 1) ? secondaryMassScale : 1.0f;
+    const int secondaryCoreMass = std::max(1, static_cast<int>(std::lround(static_cast<float>(coreMass) * secondaryScale)));
+    const int secondaryParticleMass = std::max(1, static_cast<int>(std::lround(static_cast<float>(particleMass) * secondaryScale)));
     int idx = 0; // start filling at index 0
     for (int g = 0; g < galaxyCount; ++g) {
         int countForThisGalaxy = perGalaxyBase + (g < remainder ? 1 : 0);
+        const int galaxyCoreMass = (g == 0) ? coreMass : secondaryCoreMass;
+        const int galaxyParticleMass = (g == 0) ? particleMass : secondaryParticleMass;
         // place each galaxy center at radius galaxyRadius + g*spacing and random orientation
         float centerR = galaxyRadius + g * galaxyRadiusSpacing;
         float centerTheta = static_cast<float>(dis(gen)) * twoPi;
@@ -159,8 +166,10 @@ void generateGalaxies(
         // Compute a simple circular speed around origin using the combined mass (SMBHs + disks)
         // as an approximation so SMBHs orbit the system center instead of being static.
         // Approximate total mass as (galaxyCount * coreMass + totalDiskParticles * particleMass).
-        const double approxTotalMass = static_cast<double>(galaxyCount) * static_cast<double>(coreMass)
-                                      + static_cast<double>(totalDiskParticles) * static_cast<double>(particleMass);
+        const double approxTotalMass = static_cast<double>(galaxyCoreMass)
+                                      + static_cast<double>(countForThisGalaxy) * static_cast<double>(galaxyParticleMass)
+                                      + static_cast<double>(galaxyCount - 1) * static_cast<double>(secondaryCoreMass)
+                                      + static_cast<double>(totalDiskParticles - countForThisGalaxy) * static_cast<double>(secondaryParticleMass);
 
         // SMBH index
         if (idx >= totalParticles) break;
@@ -177,10 +186,10 @@ void generateGalaxies(
             smbhSpeed = std::sqrt(Physics::GravityConstant * static_cast<float>(approxTotalMass)) * smbhR / denom;
         }
         fVector3 smbhVel = smbhTangent * smbhSpeed;
-        particles[idx] = std::make_shared<Particle>(smbhPos, smbhVel, coreMass);
+        particles[idx] = std::make_shared<Particle>(smbhPos, smbhVel, galaxyCoreMass);
         ++idx;
 
-        float perGalaxyDiskMassTotal = static_cast<float>(countForThisGalaxy * particleMass);
+        float perGalaxyDiskMassTotal = static_cast<float>(countForThisGalaxy * galaxyParticleMass);
         for (int j = 0; j < countForThisGalaxy && idx < totalParticles; ++j, ++idx) {
             float r = sersic.sample(gen, dis);
             int armIndex = static_cast<int>(dis(gen) * armCount) % armCount;
@@ -208,7 +217,7 @@ void generateGalaxies(
 
             double fracEnclosed = sersic.cdfAt(static_cast<double>(r));
             float diskMassEnclosed = static_cast<float>(fracEnclosed * static_cast<double>(perGalaxyDiskMassTotal));
-            float effectiveMass = static_cast<float>(coreMass) + diskMassEnclosed;
+            float effectiveMass = static_cast<float>(galaxyCoreMass) + diskMassEnclosed;
 
             const float eps2 = Physics::SofteningSquared;
             float orbitSpeed = 0.0f;
@@ -219,7 +228,7 @@ void generateGalaxies(
             }
 
             fVector3 velocity = tangent * orbitSpeed;
-            particles[idx] = std::make_shared<Particle>(position, velocity, particleMass);
+            particles[idx] = std::make_shared<Particle>(position, velocity, galaxyParticleMass);
         }
     }
     // If any particle slots remain (due to rounding or other), fill them with

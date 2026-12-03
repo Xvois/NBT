@@ -6,6 +6,7 @@ set(SOURCES
         OctTree.cpp
         fVector3.cpp
         Physics.cpp
+        Dynamics.cpp
         GalaxyInitializer.cpp
         Diagnostics.cpp
         Hdf5SnapshotWriter.cpp

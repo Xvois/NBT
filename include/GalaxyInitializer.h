@@ -26,6 +26,7 @@ void generateGalaxies(
     float speedScale,
     int coreMass,
     int particleMass,
+    float secondaryMassScale,
     std::mt19937 &gen
 );
 

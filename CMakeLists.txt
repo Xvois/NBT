@@ -50,8 +50,29 @@ add_executable(NBT main.cpp
         src/Hdf5SnapshotWriter.cpp
         include/DeviceNode.h
         include/ForceKernel.h
+        include/Dynamics.h
+        src/Dynamics.cpp
         ${NBT_CUDA_SOURCES}
 )
+
+# Physics tests: same integrator and tree, no window, prints a table per test.
+option(NBT_BUILD_TESTS "Build the physics test binary" ON)
+
+if(NBT_BUILD_TESTS)
+    add_executable(nbt_tests tests/physics_tests.cpp)
+    target_include_directories(nbt_tests PRIVATE include)
+    target_link_libraries(nbt_tests src glfw GLEW::GLEW OpenGL::GL OpenGL::GLU)
+    if(NBT_CUDA_SOURCES)
+        target_sources(nbt_tests PRIVATE ${NBT_CUDA_SOURCES})
+        target_compile_definitions(nbt_tests PRIVATE NBT_HAVE_CUDA)
+        set_target_properties(nbt_tests PROPERTIES CUDA_ARCHITECTURES 75)
+    endif()
+    if(HDF5_FOUND)
+        target_compile_definitions(nbt_tests PRIVATE NBT_HAVE_HDF5)
+        target_include_directories(nbt_tests PRIVATE ${HDF5_INCLUDE_DIRS})
+        target_link_libraries(nbt_tests ${HDF5_LIBRARIES})
+    endif()
+endif()
 
 if(NBT_CUDA_SOURCES)
     target_compile_definitions(NBT PRIVATE NBT_HAVE_CUDA)
